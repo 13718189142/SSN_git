@@ -19,3 +19,27 @@ Current remote layout:
 The server should be treated as a run environment, not a second hand-edited
 source tree. If a change is made during remote debugging, bring it back here,
 commit it, and push again.
+
+## One-command sync
+
+For ordinary local edits, run this from `full_exp_line`:
+
+```powershell
+.\tools\ssn-sync.ps1 -Message "Describe the local change"
+```
+
+That command runs local correctness tests, commits tracked/untracked source
+changes, pushes to the `ssn` remote, pulls the server clone, and runs server
+correctness tests.
+
+To also run the stress-case diagnostic on the server:
+
+```powershell
+.\tools\ssn-sync.ps1 -Message "Describe the local change" -RunStressScenario current_stress_loose -FetchStressResults
+```
+
+Useful options:
+
+- `-SkipLocalTests`: skip the local smoke test.
+- `-SkipServerTests`: skip the server smoke test.
+- `-NoCommit`: stage changes but do not commit or push.
