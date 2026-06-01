@@ -10,9 +10,6 @@ import pandas as pd
 
 from .algorithms import (
     AlgorithmParams,
-    _active_cuts_from_projection,
-    _cuts_from_blocks,
-    _support_cuts_from_kkt_multiplier,
     all_candidate_projectors,
     allowed_trace_events,
     compatibility_threshold,
@@ -26,11 +23,14 @@ from .algorithms import (
 )
 from .losses import LogisticLoss, SquaredLoss, make_logistic_loss, make_squared_loss
 from .projection import (
+    active_prefix_cuts,
     apply_hs_jacobian,
     build_hs_jacobian,
+    cuts_from_blocks,
     dense_sorted_qp_projection,
     feasibility_violations,
     local_cell_residual,
+    multiplier_support_cuts,
     project_permutahedron,
 )
 from .spectral import SpectralProblem, make_spectrum
@@ -120,9 +120,9 @@ def hs_candidate_projector_tests() -> list[dict[str, object]]:
     rows.append(_record("hs_candidate_unique_blocks", len(free_blocks) == len(set(free_blocks)), len(free_blocks)))
     rows.append(_record("hs_candidate_includes_pava_cell", free_base.blocks in set(free_blocks), str(free_base.blocks)))
 
-    active = set(_active_cuts_from_projection(free_base, tol=1e-10))
-    support = set(_support_cuts_from_kkt_multiplier(free_base, tuple(sorted(active)), tol=1e-10))
-    subset_ok = all(support <= set(_cuts_from_blocks(blocks, free_problem.n)) <= active for blocks in free_blocks)
+    active = set(active_prefix_cuts(free_base, tol=1e-10))
+    support = set(multiplier_support_cuts(free_base, tuple(sorted(active)), tol=1e-10))
+    subset_ok = all(support <= set(cuts_from_blocks(blocks, free_problem.n)) <= active for blocks in free_blocks)
     rows.append(_record("hs_candidate_support_subset_K_subset_active", subset_ok, f"{len(support)}/{len(active)}"))
 
     constrained_problem = _StaticProjectionProblem(sigma, np.array([0.0, 0.0, 1.0]))
