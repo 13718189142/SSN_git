@@ -35,6 +35,13 @@ function Assert-Program {
     }
 }
 
+function Assert-LastExit {
+    param([string]$Name)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Name failed with exit code $LASTEXITCODE"
+    }
+}
+
 Assert-Program "git"
 Assert-Program "ssh"
 
@@ -51,29 +58,37 @@ try {
             }
             $code = @'
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd()))
 from full_exp_line.tests import run_all_tests
 out = Path("full_exp_line/_tmp_git_smoke_local")
 df = run_all_tests(out)
 passed = int(df.passed.sum())
 total = len(df)
-print(f"{passed} / {total}")
+print(passed, "/", total)
 failed = df[~df.passed]
 if len(failed):
     print(failed.to_string(index=False))
 raise SystemExit(0 if passed == total else 1)
 '@
+            $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ssn_local_smoke_{0}.py" -f ([guid]::NewGuid().ToString("N")))
+            Set-Content -LiteralPath $tmp -Value $code -Encoding UTF8
             Push-Location $PackageRoot
             try {
-                & $Python -B -c $code
+                & $Python -B $tmp
+                Assert-LastExit "Local correctness tests"
             } finally {
                 Pop-Location
+                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             }
         }
     }
 
     Invoke-Step "Stage local changes" {
         git add -A
+        Assert-LastExit "git add"
         $status = git status --porcelain
+        Assert-LastExit "git status"
         if ($status) {
             Write-Host $status
         } else {
@@ -88,6 +103,7 @@ raise SystemExit(0 if passed == total else 1)
         }
         Invoke-Step "Commit local changes" {
             git commit -m $Message
+            Assert-LastExit "git commit"
         }
     } elseif ($hasChanges -and $NoCommit) {
         Write-Host "Leaving staged changes uncommitted because -NoCommit was supplied."
@@ -96,31 +112,44 @@ raise SystemExit(0 if passed == total else 1)
     if (-not [bool](git status --porcelain)) {
         Invoke-Step "Push to server remote" {
             git push
+            Assert-LastExit "git push"
         }
 
         Invoke-Step "Update server clone" {
             $pullCmd = "cd $ServerRepo && git pull --ff-only && git rev-parse --short HEAD"
             ssh $SshHost $pullCmd
+            Assert-LastExit "server git pull"
         }
 
         if (-not $SkipServerTests) {
             Invoke-Step "Run server correctness tests" {
-                $serverTest = @"
-cd $ServerParent && $ServerPython -B - <<'PY'
+                $serverCode = @'
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path.cwd()))
 from full_exp_line.tests import run_all_tests
 out = Path("full_exp_line/_tmp_git_smoke")
 df = run_all_tests(out)
 passed = int(df.passed.sum())
 total = len(df)
-print(f"{passed} / {total}")
+print(passed, "/", total)
 failed = df[~df.passed]
 if len(failed):
     print(failed.to_string(index=False))
 raise SystemExit(0 if passed == total else 1)
-PY
-"@
-                ssh $SshHost $serverTest
+'@
+                $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("ssn_server_smoke_{0}.py" -f ([guid]::NewGuid().ToString("N")))
+                Set-Content -LiteralPath $tmp -Value $serverCode -Encoding UTF8
+                try {
+                    scp -q $tmp "$SshHost`:/tmp/ssn_server_smoke.py"
+                    Assert-LastExit "copy server smoke test"
+                    $serverTest = "cd $ServerParent && $ServerPython -B /tmp/ssn_server_smoke.py"
+                    ssh $SshHost $serverTest
+                    Assert-LastExit "Server correctness tests"
+                } finally {
+                    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                    ssh $SshHost "rm -f /tmp/ssn_server_smoke.py" | Out-Null
+                }
             }
         }
 
@@ -128,6 +157,7 @@ PY
             Invoke-Step "Run server stress scenario: $RunStressScenario" {
                 $runCmd = "cd $ServerParent && $ServerPython -B full_exp_line/run_stress_case_try_20260531.py --scenario $RunStressScenario"
                 ssh $SshHost $runCmd
+                Assert-LastExit "server stress scenario"
             }
         }
 
@@ -139,6 +169,7 @@ PY
                     Remove-Item -LiteralPath $target -Recurse -Force
                 }
                 scp -q -r "$SshHost`:$ServerRepo/stress_case_try_20260531" $target
+                Assert-LastExit "fetch stress results"
                 Write-Host "Fetched to $target"
             }
         }
