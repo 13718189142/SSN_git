@@ -39,6 +39,7 @@ rhoe_theta_diagnostics/
 small_diagnostics_plots/
 small_diagnostics_unbounded_eg/
 stress_case_try*/
+candidate_selection_experiments/outputs/
 
 # Keep curated reports even when their output directories are ignored.
 failure_tuning_20260531/*
