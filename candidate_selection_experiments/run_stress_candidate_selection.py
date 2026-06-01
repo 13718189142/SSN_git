@@ -313,8 +313,16 @@ def run_best_candidate_policy(
     opts: SelectionOptions,
     scenario: str,
     params: AlgorithmParams,
+    *,
+    flush_every: int = 25,
 ) -> pd.DataFrame:
     output_root.mkdir(parents=True, exist_ok=True)
+    raw_dir = output_root / "results" / "raw"
+    summary_dir = output_root / "results" / "summary"
+    fig_dir = output_root / "figures"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    summary_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
     problem = stress_problem()
     w = np.zeros(problem.d, dtype=float)
     lam = problem.restored_lambda(w, problem.sigma.copy()).value
@@ -322,6 +330,43 @@ def run_best_candidate_policy(
     start_run = perf_counter()
     deadline = start_run + params.time_limit if params.time_limit > 0 else None
     rows: list[dict[str, Any]] = []
+
+    def flush_live(force: bool = False) -> None:
+        if not rows:
+            return
+        if not force and flush_every > 0 and len(rows) % flush_every != 0:
+            return
+        frame = pd.DataFrame(rows)
+        frame.to_csv(raw_dir / "traces_live.csv", index=False)
+        last = rows[-1]
+        heartbeat = {
+            "scenario": scenario,
+            "k": last.get("k"),
+            "event_type": last.get("event_type"),
+            "residual_norm": last.get("residual_norm"),
+            "residual_r1_norm": last.get("residual_r1_norm"),
+            "residual_r2_norm": last.get("residual_r2_norm"),
+            "cum_time_sec": last.get("cum_time_sec"),
+            "rows": len(rows),
+        }
+        (output_root / "heartbeat.json").write_text(json.dumps(heartbeat, indent=2), encoding="utf-8")
+        print(
+            "PROGRESS",
+            scenario,
+            "k=",
+            heartbeat["k"],
+            "event=",
+            heartbeat["event_type"],
+            "res=",
+            f"{float(heartbeat['residual_norm']):.6e}",
+            "r1=",
+            f"{float(heartbeat['residual_r1_norm']):.6e}",
+            "r2=",
+            f"{float(heartbeat['residual_r2_norm']):.6e}",
+            "time=",
+            f"{float(heartbeat['cum_time_sec']):.1f}",
+            flush=True,
+        )
 
     def append_row(k: int, event: str, step_time: float, extra: dict[str, Any] | None = None) -> None:
         r1, r2, r = residual_split(problem, w, lam)
@@ -344,6 +389,7 @@ def run_best_candidate_policy(
         if extra:
             row.update(extra)
         rows.append(row)
+        flush_live()
 
     append_row(-1, "INIT", 0.0)
     for k in range(params.max_outer):
@@ -489,13 +535,8 @@ def run_best_candidate_policy(
         append_row(params.max_outer, "FAIL", 0.0, {"termination_reason": "max_outer"})
 
     traces = pd.DataFrame(rows)
-    raw_dir = output_root / "results" / "raw"
-    summary_dir = output_root / "results" / "summary"
-    fig_dir = output_root / "figures"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    summary_dir.mkdir(parents=True, exist_ok=True)
-    fig_dir.mkdir(parents=True, exist_ok=True)
     traces.to_csv(raw_dir / "traces.csv", index=False)
+    traces.to_csv(raw_dir / "traces_live.csv", index=False)
 
     final = traces.iloc[-1]
     summary = {
@@ -534,6 +575,7 @@ def run_best_candidate_policy(
     plt.close(fig)
     print(pd.DataFrame([summary]).to_string(index=False))
     print(f"Output: {output_root}")
+    flush_live(force=True)
     return traces
 
 
@@ -547,6 +589,7 @@ def main() -> int:
     parser.add_argument("--ssn-useful-ratio", type=float, default=None)
     parser.add_argument("--output-tag", default="")
     parser.add_argument("--output-root", default="")
+    parser.add_argument("--flush-every", type=int, default=25)
     args = parser.parse_args()
     opts = SCENARIOS[args.scenario]
     if args.candidate_budget is not None:
@@ -560,7 +603,7 @@ def main() -> int:
     )
     run_name = args.output_tag.strip() or args.scenario
     output_root = Path(args.output_root) if args.output_root else Path(__file__).resolve().parent / "outputs" / run_name
-    run_best_candidate_policy(output_root, opts, run_name, params)
+    run_best_candidate_policy(output_root, opts, run_name, params, flush_every=args.flush_every)
     return 0
 
 
