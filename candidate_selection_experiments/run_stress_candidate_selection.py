@@ -52,10 +52,24 @@ class SelectionOptions:
     elite_residual_ratio: float = 0.20
     elite_compat_ratio: float = 0.10
     enable_dual_face: bool = False
+    enable_trial_dual_polish: bool = False
+    enable_stationarity_filter: bool = False
+    enable_sqp_rescue: bool = False
     active_loss_tol: float = 1e-10
     dual_face_reg: float = 1e-12
     dual_face_r2_tol: float = 1e-8
     dual_face_min_improvement: float = 1e-12
+    dual_polish_r2_cap_factor: float = 10.0
+    dual_polish_r2_cap_abs: float = 1e-5
+    rho1_strong: float = 0.90
+    stationarity_r2_rel: float = 1e-2
+    stationarity_r2_abs: float = 1e-5
+    stationarity_r1_min: float = 1e-6
+    sqp_tau_w: float = 1e-8
+    sqp_tau_t: float = 1e-12
+    sqp_tau_lambda: float = 1e-10
+    sqp_max_ls: int = 30
+    sqp_accept_ratio: float = 0.995
 
 
 SCENARIOS: dict[str, SelectionOptions] = {
@@ -66,6 +80,25 @@ SCENARIOS: dict[str, SelectionOptions] = {
         candidate_budget=16,
         ssn_useful_ratio=0.90,
         enable_dual_face=True,
+    ),
+    "trial_polish_b4_useful090": SelectionOptions(
+        candidate_budget=4,
+        ssn_useful_ratio=0.90,
+        enable_trial_dual_polish=True,
+    ),
+    "stationarity_rescue_b4_useful090": SelectionOptions(
+        candidate_budget=4,
+        ssn_useful_ratio=0.90,
+        enable_trial_dual_polish=True,
+        enable_stationarity_filter=True,
+        enable_sqp_rescue=True,
+    ),
+    "stationarity_rescue_b6_useful090": SelectionOptions(
+        candidate_budget=6,
+        ssn_useful_ratio=0.90,
+        enable_trial_dual_polish=True,
+        enable_stationarity_filter=True,
+        enable_sqp_rescue=True,
     ),
 }
 
@@ -153,6 +186,7 @@ def evaluate_candidate(
     candidate_name: str,
     projector,
     theta_k: float,
+    opts: SelectionOptions,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     direction = compute_direction(problem, w, lam, rk, params, projector, candidate_name, theta_k=theta_k)
     stats = {
@@ -170,6 +204,7 @@ def evaluate_candidate(
     for j in range(params.m_ls + 1):
         alpha = params.gamma**j
         trial = _trial(problem, w, lam, direction, rk, alpha, params, restore=True)
+        trial = polish_trial_if_enabled(problem, trial, rk, opts)
         compat_pass, residual_pass = compat_and_residual_pass(method, trial, rk, alpha, params)
         if compat_pass and residual_pass:
             accepted_trials.append(
@@ -182,6 +217,8 @@ def evaluate_candidate(
                     "alpha": float(alpha),
                     "residual_norm": float(trial["residual_norm"]),
                     "residual_ratio": float(trial["residual_ratio"]),
+                    "residual_r1_norm": float(trial["residual_r1_norm"]),
+                    "residual_r2_norm": float(trial["residual_r2_norm"]),
                     "compat_eff": float(trial["compat_effective_ratio"]),
                     "linear_eff": float(direction.linear_forcing_effective_ratio),
                     "cg_iters": int(direction.cg_iters),
@@ -260,6 +297,316 @@ def solve_simplex_qp(G: np.ndarray, lam_old: np.ndarray, reg: float) -> np.ndarr
     if total <= 0:
         return lam_old
     return x / total
+
+
+def active_face_stationarity_diagnostic(problem, w: np.ndarray, lam: np.ndarray, reg: float) -> pd.DataFrame:
+    losses = problem.losses(w)
+    grads = problem.loss.grad_matrix(w)
+    max_loss = float(np.max(losses))
+    loss_scale = max(1.0, abs(max_loss), float(np.linalg.norm(losses, ord=np.inf)))
+    r1_old, r2_old, r_old = residual_split(problem, w, lam)
+    support = np.flatnonzero(lam > 1e-12)
+    support_loss_gap = 0.0
+    if support.size:
+        support_loss_gap = float(np.max(max_loss - losses[support]))
+
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[int, ...]] = set()
+    for delta in [
+        0.0,
+        1e-14 * loss_scale,
+        1e-12 * loss_scale,
+        1e-10 * loss_scale,
+        1e-8 * loss_scale,
+        1e-6 * loss_scale,
+        1e-4 * loss_scale,
+        1e-2 * loss_scale,
+    ]:
+        active = np.flatnonzero(losses >= max_loss - delta)
+        key = tuple(int(i) for i in active)
+        if active.size == 0 or key in seen:
+            continue
+        seen.add(key)
+
+        G = grads[active, :]
+        lam0 = lam[active].copy()
+        if float(np.sum(lam0)) <= 1e-14:
+            lam0 = np.ones(active.size) / active.size
+        else:
+            lam0 = np.maximum(lam0, 0.0)
+            lam0 /= float(np.sum(lam0))
+
+        lam_active = solve_simplex_qp(G, lam0, reg)
+        lam_replaced = np.zeros_like(lam)
+        lam_replaced[active] = lam_active
+        r1_new, r2_new, r_new = residual_split(problem, w, lam_replaced)
+        try:
+            gram_cond = float(np.linalg.cond(G @ G.T + reg * np.eye(active.size)))
+        except np.linalg.LinAlgError:
+            gram_cond = math.inf
+        rows.append(
+            {
+                "delta": float(delta),
+                "active_size": int(active.size),
+                "phi_min_active_grad_norm": float(np.linalg.norm(G.T @ lam_active)),
+                "residual_after_lambda_replacement": float(r_new),
+                "r1_after_lambda_replacement": float(r1_new),
+                "r2_after_lambda_replacement": float(r2_new),
+                "current_residual": float(r_old),
+                "current_r1": float(r1_old),
+                "current_r2": float(r2_old),
+                "current_lambda_support_size": int(support.size),
+                "current_lambda_support_loss_gap_max": support_loss_gap,
+                "lambda_replacement_support_size": int(np.count_nonzero(lam_replaced > 1e-12)),
+                "active_gram_condition": gram_cond,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def active_delta_grid(losses: np.ndarray) -> list[float]:
+    max_loss = float(np.max(losses))
+    loss_scale = max(1.0, abs(max_loss), float(np.linalg.norm(losses, ord=np.inf)))
+    return [
+        0.0,
+        1e-14 * loss_scale,
+        1e-12 * loss_scale,
+        1e-10 * loss_scale,
+        1e-8 * loss_scale,
+        1e-6 * loss_scale,
+        1e-4 * loss_scale,
+        1e-2 * loss_scale,
+    ]
+
+
+def maxloss_dual_polish_grid(
+    problem,
+    w: np.ndarray,
+    lam: np.ndarray,
+    opts: SelectionOptions,
+    *,
+    r2_reference: float | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    spectrum = str(problem.metadata.get("spectrum", ""))
+    if spectrum != "max_loss":
+        return lam, {"dual_polish_applied": False, "dual_polish_reason": "not_max_loss"}
+
+    losses = problem.losses(w)
+    grads = problem.loss.grad_matrix(w)
+    max_loss = float(np.max(losses))
+    r1_old, r2_old, r_old = residual_split(problem, w, lam)
+    r2_base = r2_old if r2_reference is None else float(r2_reference)
+    r2_cap = max(opts.dual_polish_r2_cap_abs, opts.dual_polish_r2_cap_factor * r2_base)
+    best: dict[str, Any] | None = None
+    seen: set[tuple[int, ...]] = set()
+
+    for delta in active_delta_grid(losses):
+        active = np.flatnonzero(losses >= max_loss - delta)
+        key = tuple(int(i) for i in active)
+        if active.size == 0 or key in seen:
+            continue
+        seen.add(key)
+
+        G = grads[active, :]
+        lam0 = lam[active].copy()
+        if float(np.sum(lam0)) <= 1e-14:
+            lam0 = np.ones(active.size) / active.size
+        else:
+            lam0 = np.maximum(lam0, 0.0)
+            lam0 /= float(np.sum(lam0))
+
+        lam_active = solve_simplex_qp(G, lam0, opts.dual_face_reg)
+        lam_candidate = np.zeros_like(lam)
+        lam_candidate[active] = lam_active
+        r1_new, r2_new, r_new = residual_split(problem, w, lam_candidate)
+        if r2_new > r2_cap:
+            continue
+        candidate = {
+            "lam": lam_candidate,
+            "r": r_new,
+            "r1": r1_new,
+            "r2": r2_new,
+            "delta": float(delta),
+            "active_size": int(active.size),
+        }
+        if best is None or (candidate["r"], candidate["r1"], candidate["r2"]) < (best["r"], best["r1"], best["r2"]):
+            best = candidate
+
+    if best is not None and best["r"] <= r_old - opts.dual_face_min_improvement:
+        return np.asarray(best["lam"]), {
+            "dual_polish_applied": True,
+            "dual_polish_r_old": float(r_old),
+            "dual_polish_r_new": float(best["r"]),
+            "dual_polish_r1_new": float(best["r1"]),
+            "dual_polish_r2_new": float(best["r2"]),
+            "dual_polish_active_size": int(best["active_size"]),
+            "dual_polish_delta": float(best["delta"]),
+        }
+
+    stats = {
+        "dual_polish_applied": False,
+        "dual_polish_r_old": float(r_old),
+        "dual_polish_r_new": float(best["r"]) if best is not None else math.inf,
+        "dual_polish_r1_new": float(best["r1"]) if best is not None else math.inf,
+        "dual_polish_r2_new": float(best["r2"]) if best is not None else math.inf,
+        "dual_polish_active_size": int(best["active_size"]) if best is not None else 0,
+        "dual_polish_delta": float(best["delta"]) if best is not None else math.nan,
+    }
+    return lam, stats
+
+
+def polish_trial_if_enabled(
+    problem,
+    trial: dict[str, Any],
+    rk: float,
+    opts: SelectionOptions,
+) -> dict[str, Any]:
+    w_trial = np.asarray(trial["w"])
+    lam_trial = np.asarray(trial["lam"])
+    if opts.enable_trial_dual_polish:
+        lam_polished, polish_stats = maxloss_dual_polish_grid(problem, w_trial, lam_trial, opts)
+        trial = dict(trial)
+        trial["lam"] = lam_polished
+        r1_norm, r2_norm, residual_norm = residual_split(problem, w_trial, lam_polished)
+        trial["residual_norm"] = residual_norm
+        trial["residual_ratio"] = residual_norm / max(rk, 1e-300)
+        trial["residual_r1_norm"] = r1_norm
+        trial["residual_r2_norm"] = r2_norm
+        trial.update({f"trial_{key}": value for key, value in polish_stats.items()})
+        return trial
+
+    trial = dict(trial)
+    r1_norm, r2_norm, _ = residual_split(problem, w_trial, lam_trial)
+    trial["residual_r1_norm"] = r1_norm
+    trial["residual_r2_norm"] = r2_norm
+    return trial
+
+
+def stationarity_mode(r1: float, r2: float, opts: SelectionOptions) -> bool:
+    return bool(r2 <= max(opts.stationarity_r2_abs, opts.stationarity_r2_rel * r1) and r1 >= opts.stationarity_r1_min)
+
+
+def strong_stationarity_trial(
+    selected: dict[str, Any] | None,
+    current_r1: float,
+    current_r2: float,
+    opts: SelectionOptions,
+) -> bool:
+    if selected is None:
+        return False
+    trial_r1 = float(selected.get("residual_r1_norm", math.inf))
+    trial_r2 = float(selected.get("residual_r2_norm", math.inf))
+    return bool(
+        trial_r1 <= opts.rho1_strong * current_r1
+        and trial_r2 <= max(opts.dual_polish_r2_cap_abs, opts.dual_polish_r2_cap_factor * current_r2)
+    )
+
+
+def full_lam_from_active(n: int, active: np.ndarray, lam_active: np.ndarray) -> np.ndarray:
+    lam = np.zeros(n, dtype=float)
+    lam[active] = lam_active
+    return lam
+
+
+def active_epigraph_sqp_rescue(problem, w: np.ndarray, lam: np.ndarray, opts: SelectionOptions) -> dict[str, Any] | None:
+    spectrum = str(problem.metadata.get("spectrum", ""))
+    if spectrum != "max_loss":
+        return None
+
+    losses = problem.losses(w)
+    grads = problem.loss.grad_matrix(w)
+    t = float(np.max(losses))
+    r_old = problem.residual_norm(w, lam)
+    best: dict[str, Any] | None = None
+    seen: set[tuple[int, ...]] = set()
+
+    for delta in active_delta_grid(losses):
+        active = np.flatnonzero(losses >= t - delta)
+        key = tuple(int(i) for i in active)
+        if active.size == 0 or key in seen:
+            continue
+        seen.add(key)
+
+        G = grads[active, :]
+        lam0 = lam[active].copy()
+        if float(np.sum(lam0)) <= 1e-14:
+            lam0 = np.ones(active.size) / active.size
+        else:
+            lam0 = np.maximum(lam0, 0.0)
+            lam0 /= float(np.sum(lam0))
+        lam_active = solve_simplex_qp(G, lam0, opts.dual_face_reg)
+        lam_full = full_lam_from_active(problem.n, active, lam_active)
+        H = problem.loss.hessian_weighted_dense(w, lam_full)
+        H = H + opts.sqp_tau_w * np.eye(problem.d)
+        c = losses[active] - t
+
+        d = problem.d
+        m = int(active.size)
+        kkt = np.zeros((d + 1 + m, d + 1 + m), dtype=float)
+        rhs = np.zeros(d + 1 + m, dtype=float)
+        kkt[:d, :d] = H
+        kkt[:d, d + 1 :] = G.T
+        kkt[d, d] = opts.sqp_tau_t
+        kkt[d, d + 1 :] = -1.0
+        kkt[d + 1 :, :d] = G
+        kkt[d + 1 :, d] = -1.0
+        kkt[d + 1 :, d + 1 :] = -opts.sqp_tau_lambda * np.eye(m)
+        rhs[:d] = -(G.T @ lam_active)
+        rhs[d] = -(1.0 - float(np.sum(lam_active)))
+        rhs[d + 1 :] = -c
+
+        try:
+            sol = np.linalg.solve(kkt, rhs)
+        except np.linalg.LinAlgError:
+            sol = np.linalg.lstsq(kkt, rhs, rcond=None)[0]
+        if not np.all(np.isfinite(sol)):
+            continue
+        dw = sol[:d]
+        dlam_active = sol[d + 1 :]
+
+        max_step_lam = 1.0
+        negative = dlam_active < 0.0
+        if np.any(negative):
+            max_step_lam = min(1.0, 0.99 * float(np.min(-lam_active[negative] / dlam_active[negative])))
+        if max_step_lam <= 0.0 or not math.isfinite(max_step_lam):
+            continue
+
+        for j in range(opts.sqp_max_ls + 1):
+            alpha = min(max_step_lam, 0.8**j)
+            w_trial = w + alpha * dw
+            lam_active_trial = np.maximum(lam_active + alpha * dlam_active, 0.0)
+            total = float(np.sum(lam_active_trial))
+            if total <= 1e-14:
+                continue
+            lam_active_trial /= total
+            lam_trial = full_lam_from_active(problem.n, active, lam_active_trial)
+            lam_restored = problem.project_lambda(lam_trial + problem.losses(w_trial)).value
+            lam_polished, polish_stats = maxloss_dual_polish_grid(problem, w_trial, lam_restored, opts)
+            r1_trial, r2_trial, r_trial = residual_split(problem, w_trial, lam_polished)
+            candidate = {
+                "w": w_trial,
+                "lam": lam_polished,
+                "residual_norm": r_trial,
+                "residual_r1_norm": r1_trial,
+                "residual_r2_norm": r2_trial,
+                "residual_ratio": r_trial / max(r_old, 1e-300),
+                "sqp_alpha": float(alpha),
+                "sqp_line_search_j": int(j),
+                "sqp_delta": float(delta),
+                "sqp_active_size": int(m),
+                "sqp_step_norm_w": float(np.linalg.norm(alpha * dw)),
+                **{f"sqp_{key}": value for key, value in polish_stats.items()},
+            }
+            if best is None or (candidate["residual_norm"], candidate["residual_r1_norm"], candidate["residual_r2_norm"]) < (
+                best["residual_norm"],
+                best["residual_r1_norm"],
+                best["residual_r2_norm"],
+            ):
+                best = candidate
+
+    if best is not None and float(best["residual_norm"]) <= opts.sqp_accept_ratio * r_old:
+        return best
+    return None
 
 
 def maxloss_dual_face_correction(problem, w: np.ndarray, lam: np.ndarray, opts: SelectionOptions) -> tuple[np.ndarray, dict[str, Any]]:
@@ -435,6 +782,7 @@ def run_best_candidate_policy(
                 candidate_name,
                 projector,
                 theta_k,
+                opts,
             )
             candidate_stats.append(stats)
             hvp_calls_total += int(stats.get("hvp_calls", 0) or 0)
@@ -460,8 +808,12 @@ def run_best_candidate_policy(
         selected_compat: float | str = ""
         selected_linear_eff: float | str = ""
         selected_mu: float | str = ""
+        selected_r1: float | str = ""
+        selected_r2: float | str = ""
+        rescue_stats: dict[str, Any] = {}
+        stationarity_active = bool(opts.enable_stationarity_filter and stationarity_mode(r1, r2, opts))
 
-        if should_accept_selected(selected, rk, params, opts):
+        if stationarity_active and strong_stationarity_trial(selected, r1, r2, opts):
             assert selected is not None
             trial = selected["trial"]
             w = np.asarray(trial["w"])
@@ -473,29 +825,80 @@ def run_best_candidate_policy(
             selected_compat = float(selected["compat_eff"])
             selected_linear_eff = float(selected["linear_eff"])
             selected_mu = float(selected["mu"])
+            selected_r1 = float(selected["residual_r1_norm"])
+            selected_r2 = float(selected["residual_r2_norm"])
+            event = "LS_FIRST" if selected_j == 0 else "LS_BACKTRACK"
+            accept_quality = "stationarity_strong"
+        elif (not stationarity_active) and should_accept_selected(selected, rk, params, opts):
+            assert selected is not None
+            trial = selected["trial"]
+            w = np.asarray(trial["w"])
+            lam = np.asarray(trial["lam"])
+            selected_ratio = float(selected["residual_ratio"])
+            selected_name = str(selected["candidate_name"])
+            selected_alpha = float(selected["alpha"])
+            selected_j = int(selected["line_search_j"])
+            selected_compat = float(selected["compat_eff"])
+            selected_linear_eff = float(selected["linear_eff"])
+            selected_mu = float(selected["mu"])
+            selected_r1 = float(selected["residual_r1_norm"])
+            selected_r2 = float(selected["residual_r2_norm"])
             event = "LS_FIRST" if selected_j == 0 else "LS_BACKTRACK"
             accept_quality = "strong"
         else:
-            w_eg, lam_eg, eg_stats = eg_fallback(problem, w, lam, rk, params, deadline)
-            eg_r = problem.residual_norm(w_eg, lam_eg)
-            if selected is not None and eg_r > float(selected["residual_norm"]):
-                trial = selected["trial"]
-                w = np.asarray(trial["w"])
-                lam = np.asarray(trial["lam"])
-                selected_ratio = float(selected["residual_ratio"])
-                selected_name = str(selected["candidate_name"])
-                selected_alpha = float(selected["alpha"])
-                selected_j = int(selected["line_search_j"])
-                selected_compat = float(selected["compat_eff"])
-                selected_linear_eff = float(selected["linear_eff"])
-                selected_mu = float(selected["mu"])
-                event = "LS_WEAK_ACCEPT"
-                accept_quality = "weak_after_eg_fail"
+            rescued = False
+            if stationarity_active:
+                lam_polished, polish_stats = maxloss_dual_polish_grid(problem, w, lam, opts, r2_reference=r2)
+                rescue_stats.update({f"rescue_{key}": value for key, value in polish_stats.items()})
+                if bool(polish_stats.get("dual_polish_applied", False)):
+                    w = w
+                    lam = lam_polished
+                    selected_ratio = float(polish_stats["dual_polish_r_new"]) / max(rk, 1e-300)
+                    event = "LAMBDA_POLISH"
+                    accept_quality = "stationarity_lambda_polish"
+                    rescued = True
+                if not rescued and opts.enable_sqp_rescue:
+                    sqp_trial = active_epigraph_sqp_rescue(problem, w, lam, opts)
+                    if sqp_trial is not None:
+                        w = np.asarray(sqp_trial["w"])
+                        lam = np.asarray(sqp_trial["lam"])
+                        selected_ratio = float(sqp_trial["residual_ratio"])
+                        selected_r1 = float(sqp_trial["residual_r1_norm"])
+                        selected_r2 = float(sqp_trial["residual_r2_norm"])
+                        event = "SQP_RESCUE"
+                        accept_quality = "stationarity_sqp_rescue"
+                        rescue_stats.update({key: value for key, value in sqp_trial.items() if key not in {"w", "lam"}})
+                        rescued = True
+
+            if rescued:
+                pass
             else:
-                w, lam = w_eg, lam_eg
-                selected_ratio = eg_r / max(rk, 1e-300)
-                event = "EG_FALLBACK"
-                accept_quality = "eg_preferred"
+                w_eg, lam_eg, eg_stats = eg_fallback(problem, w, lam, rk, params, deadline)
+                eg_r = problem.residual_norm(w_eg, lam_eg)
+                r2_cap = max(opts.dual_polish_r2_cap_abs, opts.dual_polish_r2_cap_factor * r2)
+                selected_allowed = selected is not None and (
+                    not stationarity_active or float(selected.get("residual_r2_norm", math.inf)) <= r2_cap
+                )
+                if selected_allowed and eg_r > float(selected["residual_norm"]):
+                    trial = selected["trial"]
+                    w = np.asarray(trial["w"])
+                    lam = np.asarray(trial["lam"])
+                    selected_ratio = float(selected["residual_ratio"])
+                    selected_name = str(selected["candidate_name"])
+                    selected_alpha = float(selected["alpha"])
+                    selected_j = int(selected["line_search_j"])
+                    selected_compat = float(selected["compat_eff"])
+                    selected_linear_eff = float(selected["linear_eff"])
+                    selected_mu = float(selected["mu"])
+                    selected_r1 = float(selected["residual_r1_norm"])
+                    selected_r2 = float(selected["residual_r2_norm"])
+                    event = "LS_WEAK_ACCEPT"
+                    accept_quality = "weak_after_eg_fail"
+                else:
+                    w, lam = w_eg, lam_eg
+                    selected_ratio = eg_r / max(rk, 1e-300)
+                    event = "EG_FALLBACK"
+                    accept_quality = "eg_preferred"
 
         theta_k, theta_event = theta_from_selected_ratio(
             theta_k,
@@ -519,7 +922,10 @@ def run_best_candidate_policy(
                 "selected_compat_eff": selected_compat,
                 "selected_linear_eff": selected_linear_eff,
                 "selected_mu": selected_mu,
+                "selected_r1": selected_r1,
+                "selected_r2": selected_r2,
                 "accept_quality": accept_quality,
+                "stationarity_mode": stationarity_active,
                 "theta_event": theta_event,
                 "step_norm_w": float(np.linalg.norm(w - previous_w)),
                 "step_norm_lambda": float(np.linalg.norm(lam - previous_lam)),
@@ -529,6 +935,7 @@ def run_best_candidate_policy(
                 "eg_fallback_status": eg_stats.get("eg_fallback_status", ""),
                 "eg_target_met": eg_stats.get("eg_target_met", ""),
                 **dual_stats,
+                **rescue_stats,
             },
         )
     else:
@@ -537,6 +944,9 @@ def run_best_candidate_policy(
     traces = pd.DataFrame(rows)
     traces.to_csv(raw_dir / "traces.csv", index=False)
     traces.to_csv(raw_dir / "traces_live.csv", index=False)
+    np.savez_compressed(raw_dir / "final_state.npz", w=w, lam=lam)
+    diagnostic = active_face_stationarity_diagnostic(problem, w, lam, opts.dual_face_reg)
+    diagnostic.to_csv(raw_dir / "active_face_stationarity_diagnostic.csv", index=False)
 
     final = traces.iloc[-1]
     summary = {
