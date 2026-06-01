@@ -1,0 +1,45 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local backup/scratch files
+*.bak
+*.bak.py
+_tmp*/
+_diagnostics*/
+_run_logs/
+
+# Generated top-level artifacts
+figures/
+tables/
+results/
+manifest.json
+run_config.json
+numerical_section.tex
+
+# Experiment output directories
+adaptive_theta*/
+fixed_theta_diagnostics/
+hard_cases_latest_alljacobian_20260531/
+long_budget_failure_probe_20260531/
+near_tie_rescue_grid/
+near_tie_top05_diagnostics/
+paper_method_comparison_20260531/
+paper_run*/
+pure_ssn_hard_cases_20260531/
+quick_all_jacobian_20260531/
+quick_fixed_mu_*/
+rhoe_theta_diagnostics/
+small_diagnostics_plots/
+small_diagnostics_unbounded_eg/
+stress_case_try*/
+
+# Keep curated reports even when their output directories are ignored.
+failure_tuning_20260531/*
+!failure_tuning_20260531/REPORT.md

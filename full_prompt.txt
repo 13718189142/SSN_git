@@ -1,0 +1,861 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{mathrsfs}
+\usepackage{booktabs,longtable,array}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{verbatim}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\renewcommand{\algorithmicrequire}{\textbf{Input:}}
+\renewcommand{\algorithmicensure}{\textbf{Output:}}
+
+\title{Codex Prompt: Numerical Experiments for a Structure-Exploiting SSN Method for Spectral Risk Minimization}
+\author{Experiment design request}
+\date{\today}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\bw}{\bm w}
+\newcommand{\blam}{\bm\lambda}
+\newcommand{\bsig}{\bm\sigma}
+\newcommand{\bell}{\bm\ell}
+\newcommand{\bz}{\bm z}
+\newcommand{\bd}{\bm d}
+\newcommand{\Residual}{\mathcal R}
+\newcommand{\permsig}{\mathcal P_{\bsig}}
+\newcommand{\projsig}{\Pi_{\permsig}}
+\newcommand{\norm}[1]{\left\lVert #1\right\rVert}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\begin{document}
+\maketitle
+
+\section{Role of this file}
+This file is a precise implementation prompt for Codex.  The goal is to build the complete numerical section for a theory paper on deterministic finite-sample spectral risk minimization.  The paper currently has a strong theoretical algorithmic story, but it is not yet ready for an algorithm-oriented SIOPT/SIAMOPT-style submission because the experimental evidence is missing.  Codex should implement the experiments, generate all figures/tables, write an empirical analysis file, and report when the observed behavior disagrees with the hypotheses below.
+
+This file is also intended as a startup specification for a new Codex
+conversation.  A future agent should first read \code{CODEX\_HANDOFF.md} for
+the current project state and then use this file as the algorithmic source of
+truth.  Do not treat older generated figures or CSV files as evidence for the
+current adaptive-regularization algorithm unless their \code{run\_config.json}
+and \code{manifest.json} show that they were produced by the current code.
+
+The experiments must focus on the following scientific question:
+\begin{quote}
+When a full restored semismooth Newton (SSN) step is rejected, is the SSN direction still useful, so that a restored line-search along the same direction is often accepted and reduces reliance on the extragradient (EG) fallback?
+\end{quote}
+
+\section{Mathematical problem}
+We solve the finite spectral risk problem
+\begin{equation}
+    \min_{\bw\in\R^d} R_{\bsig}(\bw),
+    \qquad
+    R_{\bsig}(\bw)=\sum_{i=1}^n \sigma_i \ell_{(i)}(\bw),
+\end{equation}
+where \(\ell_{(1)}(\bw)\geq\cdots\geq \ell_{(n)}(\bw)\) are the sorted sample losses and
+\(\bsig\in\R^n\) is nonincreasing, nonnegative, and normalized to \(\sum_i\sigma_i=1\).
+Use the support-function representation
+\begin{equation}
+    R_{\bsig}(\bw)=\max_{\blam\in\permsig} \blam^T\bell(\bw),
+\end{equation}
+where \(\permsig=\operatorname{conv}\{Q\bsig:Q\hbox{ is a permutation matrix}\}\).  The residual is
+\begin{equation}
+    \Residual(\bw,\blam)=
+    \begin{bmatrix}
+        \sum_{i=1}^n \lambda_i \nabla \ell_i(\bw)\\
+        \blam-\projsig\bigl(\blam+\bell(\bw)\bigr)
+    \end{bmatrix}.
+\end{equation}
+The restoration map is
+\begin{equation}
+    \mathfrak F(\bw,\blam)=\left(\bw,\projsig(\blam+\bell(\bw))\right).
+\end{equation}
+
+\section{Algorithms that must be implemented}
+Implement all algorithms under a common interface.  Every method must return the same type of trace object and must be compatible with the same stopping rules.
+
+
+The following pseudocode is the required implementation flow.  Codex should treat these algorithm boxes as authoritative.  In particular, \textbf{Hybrid-line-fixed} must first compute the SSN direction once, then test restored damped trials with \(\alpha_j=\gamma^j\), and only call EG fallback when all line-search trials fail.  The trace must distinguish \(j=0\) from \(j>0\) acceptances.
+
+\paragraph{Required HS-Jacobian candidate set.}
+At each outer iterate, the set \(\mathscr P_k\) is not a small heuristic list.
+It must be generated from the permutahedron projector at
+\[
+    u_k=\lambda_k+\ell(w_k),\qquad
+    x_k=\Pi_{\mathcal P_\sigma}(u_k).
+\]
+Under the sorting branch selected by the projection routine, compute the active
+prefix cuts
+\[
+    \mathcal I^+(x_k)
+    =
+    \left\{q\in\{1,\ldots,n-1\}:
+    \sum_{i=1}^q x_{k,(i)}
+    =
+    \sum_{i=1}^q \sigma_i
+    \right\},
+\]
+and the support of the projection KKT multiplier, \(\operatorname{supp}(\nu)\).
+Then enumerate every cut set
+\[
+    K:\qquad
+    \operatorname{supp}(\nu)\subseteq K\subseteq \mathcal I^+(x_k),
+\]
+construct the corresponding block partition, and try the induced
+HS-Jacobian \(P_K\) in the SSN/line-search loop.  The implementation in this
+repository sorts projection inputs in nondecreasing order and uses the
+ascending version of the same prefix constraints, with block intervals
+\([{\tt start},{\tt end})\) in sorted coordinates.  Use a dedicated numerical
+tolerance for this active/support detection (the current default is
+\(\mathtt{projector\_tol}=10^{-10}\)).  The old candidates
+\code{current}, \code{vertex_like}, and \code{full_face} are insufficient and
+must not be used by the main algorithms.  Exact equal-value ties in \(u_k\) can
+create multiple sorting branches; the required default is complete enumeration
+on the stable sorting branch chosen by \code{project_permutahedron}.  A full
+enumeration of all tie permutations should be implemented only as a
+small-scale/debug mode because it can grow factorially.
+
+\begin{equation}
+\label{eq:EG_stepsize_rule}
+    \gamma_j\norm{\bm F(\bm y^j)-\bm F(\bar{\bm y}^j)}
+    \le
+    \nu\norm{\bm y^j-\bar{\bm y}^j}.
+\end{equation}
+
+\begin{algorithm}[H]
+\caption{Hybrid regularized SSN with restored line search and EG branch}
+\label{alg:hybrid-ssn-ls-eg}
+\begin{algorithmic}[1]
+\Require Initial point \(\bz_0=(\bw_0,\blam_0)\); parameters
+\(c_\pi>0\), \(\rho_{\rm N},\rho_{\rm E}\in(0,1)\),
+adaptive regularization parameters
+\(\theta_0,\underline\theta,\overline\theta,\alpha_1,\alpha_2,
+\beta_0,\beta_1,\beta_2\), an inexact-solve constant
+\(\eta_{\rm N}>0\), a line-search contraction factor
+\(\gamma\in(0,1)\), and a maximum number of line-search trials
+\(m_{\rm ls}\in\mathbb N\).
+\State Restore the initial multiplier, if necessary:
+\[
+    \bz_0\gets \mathfrak F(\bz_0).
+\]
+\For{\(k=0,1,2,\ldots\)}
+    \State \(r_k\gets \|\Residual(\bz_k)\|\). If \(r_k=0\), stop.
+    \State Write \(\bz_k=(\bw_k,\blam_k)\), set
+    \(
+        u_k\gets \blam_k+\bell(\bw_k),
+    \)
+    and set \(\mathtt{accepted}\gets\mathtt{false}\).
+    \For{each candidate HS-Jacobian \(P_k\in\mathscr P_k\)}
+        \State Set \(\mu_k\gets \max\{\theta_k r_k,\mu_{\rm floor}\}\)
+        when adaptive regularization is enabled; otherwise use the fixed
+        ablation \(\mu_k=c_\mu r_k\).
+        \State Compute an inexact SSN direction
+        \(\bd_k=(s_k,t_k)\) satisfying
+        \[
+            (J_{k,P_k}+\mu_k I)\bd_k
+            =
+            -\Residual(\bz_k),
+        \]
+        or the repository's inexact variant
+        \(\|(J_{k,P_k}+\mu_k I)\bd_k+\Residual(\bz_k)\|
+        \le \eta_{\rm N}r_k^2\).
+        \State Form the raw full trial
+        \(\bz_k^{\rm N}=\bz_k+\bd_k\), compute
+        \[
+            \rho_k=
+            -\frac{\langle \Residual(\bz_k^{\rm N}),\bd_k\rangle}
+            {\|\bd_k\|^2},
+        \]
+        and update \(\theta_{k+1}\) by the adaptive rule below.  This
+        \(\theta\)-update is performed once for the full direction and is not
+        repeated inside the line search.
+        \For{\(j=0,1,\ldots,m_{\rm ls}\)}
+            \State Set the damping parameter
+            \[
+                \alpha_j\gets \gamma^j .
+            \]
+            \State Form the raw damped Newton trial
+            \[
+                \bz_{k,j}^{\rm N}
+                :=
+                \bz_k+\alpha_j\bd_k
+                =
+                (\bw_k+\alpha_j s_k,\blam_k+\alpha_j t_k),
+            \]
+            and set
+            \[
+                u_{k,j}^{\rm N}
+                :=
+                \blam_k+\alpha_j t_k
+                +
+                \bell(\bw_k+\alpha_j s_k).
+            \]
+            \State Compute the damped projector-model error
+            \[
+                \delta_{\pi,k}(\alpha_j)
+                :=
+                \projsig(u_{k,j}^{\rm N})
+                -
+                \projsig(u_k)
+                -
+                P_k(u_{k,j}^{\rm N}-u_k).
+            \]
+            \State Restore the trial multiplier:
+            \[
+                \bz_{k,j}^{\rm R}
+                :=
+                \mathfrak F(\bz_{k,j}^{\rm N})
+                =
+                \left(
+                    \bw_k+\alpha_j s_k,
+                    \projsig(u_{k,j}^{\rm N})
+                \right).
+            \]
+            \If{
+            \(\|\delta_{\pi,k}(\alpha_j)\|\le c_\pi r_k^2\)
+            \textbf{and}
+            \(\|\Residual(\bz_{k,j}^{\rm R})\|\le \rho_{\rm N}r_k\)
+            }
+                \State \(\bz_{k+1}\gets \bz_{k,j}^{\rm R}\).
+                \State \(\mathtt{accepted}\gets\mathtt{true}\).
+                \State Log \code{event\_type=LS\_FIRST} if \(j=0\), and
+                \code{event\_type=LS\_BACKTRACK} if \(j>0\).
+                \State \textbf{break}.
+            \EndIf
+        \EndFor
+        \If{\(\mathtt{accepted}=\mathtt{true}\)}
+            \State \textbf{break}.
+        \EndIf
+    \EndFor
+    \If{\(\mathtt{accepted}=\mathtt{false}\)}
+        \State \(\bz_{k+1}\gets\) the output of
+        Algorithm~\ref{alg:EG_fallback} applied to \(\bz_k\) with reduction
+        factor \(\rho_{\rm E}\).
+        \State Log \code{event\_type=EG\_FALLBACK}.
+    \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[H]
+\caption{Hybrid full-step regularized SSN with multiplier restoration and EG branch}
+\label{alg:hybrid-ssn-eg}
+\begin{algorithmic}[1]
+\Require Initial point \(\bz_0=(\bw_0,\blam_0)\); parameters
+\(c_\pi>0\), \(\rho_{\rm N},\rho_{\rm E}\in(0,1)\),
+adaptive regularization parameters
+\(\theta_0,\underline\theta,\overline\theta,\alpha_1,\alpha_2,
+\beta_0,\beta_1,\beta_2\), and an inexact-solve constant
+\(\eta_{\rm N}>0\).
+\State Restore the initial multiplier, if necessary:
+\[
+    \bz_0\gets \mathfrak F(\bz_0).
+\]
+\For{\(k=0,1,2,\ldots\)}
+    \State \(r_k\gets \|\Residual(\bz_k)\|\). If \(r_k=0\), stop.
+    \State Write \(\bz_k=(\bw_k,\blam_k)\), set
+    \(u_k\gets \blam_k+\bell(\bw_k)\), and set
+    \(\mathtt{accepted}\gets\mathtt{false}\).
+    \For{each candidate HS-Jacobian \(P_k\in\mathscr P_k\)}
+        \State Set \(\mu_k\gets \max\{\theta_k r_k,\mu_{\rm floor}\}\)
+        when adaptive regularization is enabled; otherwise use the fixed
+        ablation \(\mu_k=c_\mu r_k\).
+        \State Compute an inexact full SSN direction
+        \(\bd_k=(s_k,t_k)\) satisfying
+        \[
+            (J_{k,P_k}+\mu_k I)\bd_k=-\Residual(\bz_k),
+        \]
+        or the inexact forcing condition
+        \(\|(J_{k,P_k}+\mu_k I)\bd_k+\Residual(\bz_k)\|
+        \le \eta_{\rm N}r_k^2\).
+        \State Form the raw full Newton trial
+        \[
+            \bz_k^{\rm N}:=\bz_k+\bd_k
+            =(\bw_k+s_k,\blam_k+t_k),
+        \]
+        compute
+        \[
+            \rho_k=
+            -\frac{\langle \Residual(\bz_k^{\rm N}),\bd_k\rangle}
+            {\|\bd_k\|^2},
+        \]
+        and update \(\theta_{k+1}\) by the adaptive rule below.
+        Then set
+        \[
+            u_k^{\rm N}:=\blam_k+t_k+\bell(\bw_k+s_k).
+        \]
+        \State Compute the projector-model error
+        \[
+            \delta_{\pi,k}
+            :=
+            \projsig(u_k^{\rm N})
+            -\projsig(u_k)
+            -P_k(u_k^{\rm N}-u_k).
+        \]
+        \State Restore the trial multiplier:
+        \[
+            \bz_k^{\rm R}:=\mathfrak F(\bz_k^{\rm N})
+            =
+            \left(\bw_k+s_k,\projsig(u_k^{\rm N})\right).
+        \]
+        \If{\(\|\delta_{\pi,k}\|\le c_\pi r_k^2\)
+        \textbf{and}
+        \(\|\Residual(\bz_k^{\rm R})\|\le \rho_{\rm N}r_k\)}
+            \State \(\bz_{k+1}\gets \bz_k^{\rm R}\).
+            \State \(\mathtt{accepted}\gets\mathtt{true}\).
+            \State Log \code{event\_type=SSN\_FULL}.
+            \State \textbf{break}.
+        \EndIf
+    \EndFor
+    \If{\(\mathtt{accepted}=\mathtt{false}\)}
+        \State \(\bz_{k+1}\gets\) the output of
+        Algorithm~\ref{alg:EG_fallback} applied to \(\bz_k\) with reduction
+        factor \(\rho_{\rm E}\).
+        \State Log \code{event\_type=EG\_FALLBACK}.
+    \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Adaptive regularization parameter}
+The default SSN regularization is
+\[
+    \mu_k=\theta_k \|\Residual(\bz_k)\|,
+\]
+with the numerical safeguard
+\[
+    \mu_k=\max\{\theta_k \|\Residual(\bz_k)\|,\mu_{\rm floor}\}.
+\]
+The scalar \(\theta_k\) is initialized at \(\theta_0\) and updated from the
+quality of the full raw Newton direction.  With
+\[
+    \rho_k=
+    -\frac{\langle \Residual(\bz_k^{\rm N}),\bd_k\rangle}{\|\bd_k\|^2},
+\]
+use
+\[
+\theta_{k+1}=
+\begin{cases}
+\max\{\underline\theta,\beta_0\theta_k\}, & \rho_k\ge \alpha_2,\\
+\min\{\overline\theta,\beta_1\theta_k\}, & \alpha_1\le \rho_k<\alpha_2,\\
+\min\{\overline\theta,\beta_2\theta_k\}, & \rho_k<\alpha_1.
+\end{cases}
+\]
+Here \(0<\beta_0<1<\beta_1<\beta_2\) and
+\(\alpha_1<\alpha_2\).  If the SSN direction cannot be computed, apply the
+failsafe update
+\[
+    \theta_{k+1}=\min\{\overline\theta,\beta_2\theta_k\}.
+\]
+For the line-search methods, compute \(\rho_k\) and update \(\theta\) once
+from the full direction before testing the damped restored trials; do not
+update \(\theta\) separately for each \(\alpha_j\).  Retain the fixed rule
+\(\mu_k=c_\mu\|\Residual(\bz_k)\|\) as an ablation only.
+The implementation stores the Newton correction \(\bc_k=-\bd_k\) and applies
+\(\bz_k^{\rm N}=\bz_k-\bc_k\); in that code convention the logged value is
+\[
+    \rho_k=
+    \frac{\langle \Residual(\bz_k-\bc_k),\bc_k\rangle}{\|\bc_k\|^2},
+\]
+which is the same sign-adjusted quality measure.
+
+\begin{algorithm}[H]
+\caption{Extragradient fallback}
+\label{alg:EG_fallback}
+\begin{algorithmic}[1]
+\Require \(\bz_k=(\bw_k,\blam_k)\), reduction parameter \(\rho\in(0,1)\)
+\State \(r_k\gets \norm{\Residual(\bz_k)}\)
+\If{\(r_k=0\)}
+    \State \Return \(\bz_k\)
+\EndIf
+\State Set \(\bm y^0\gets \bz_k\in\Omega\).
+\For{\(j=0,1,2,\ldots\)}
+    \State Choose the largest \(\gamma_j=\bar\gamma\theta^{m_j}\),
+    \(m_j\in\{0,1,2,\ldots\}\), such that, with
+    \[
+        \bar{\bm y}^j=\Pi_{\Omega}(\bm y^j-\gamma_j\bm F(\bm y^j)),
+    \]
+    the condition \eqref{eq:EG_stepsize_rule} holds.
+    \State Compute
+    \[
+        \bm y^{j+1}=\Pi_{\Omega}(\bm y^j-\gamma_j\bm F(\bar{\bm y}^j)).
+    \]
+    \If{\(\norm{\Residual(\bm y^{j+1})}\le \rho r_k\)}
+        \State \Return \(\bz_{k+1}=\bm y^{j+1}\)
+    \EndIf
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Core algorithms}
+\begin{enumerate}[label=\textbf{A\arabic*.},leftmargin=*]
+\item \textbf{EG-only.}  The extragradient method on \(\Omega=\R^d\times\permsig\), using the Armijo-type EG stepsize rule
+\begin{equation}
+    \gamma_j\norm{F(y^j)-F(\bar y^j)}\leq \nu\norm{y^j-\bar y^j},
+    \qquad
+    \bar y^j=\Pi_\Omega(y^j-\gamma_j F(y^j)).
+\end{equation}
+This is the global first-order backbone.
+
+\item \textbf{Hybrid-full.}  The current full-step restored regularized SSN with EG fallback.  At outer iterate \(\bz_k=(\bw_k,\blam_k)\), compute \(r_k=\norm{\Residual(\bz_k)}\), set \(\mu_k=\max\{\theta_k r_k,\mu_{\rm floor}\}\) under the adaptive regularization rule, compute an inexact SSN direction \(\bd_k=(s_k,t_k)\), update \(\theta_{k+1}\) from the raw full-trial quality ratio \(\rho_k\), form the raw full trial \(\bz_k^{N}=\bz_k+\bd_k\), restore it to \(\bz_k^{R}=\mathfrak F(\bz_k^{N})\), and accept only if
+\begin{equation}
+    \norm{\delta_{\pi,k}}\leq c_\pi r_k^2,
+    \qquad
+    \norm{\Residual(\bz_k^R)}\leq \rho_N r_k,
+\end{equation}
+where
+\begin{equation}
+    \delta_{\pi,k}=\projsig(u_k^N)-\projsig(u_k)-P_k(u_k^N-u_k),
+    \qquad
+    u_k=\blam_k+\bell(\bw_k),
+    \quad
+    u_k^N=\blam_k+t_k+\bell(\bw_k+s_k).
+\end{equation}
+If the full step is not accepted, call EG fallback until \(\norm{\Residual(\bz_{k+1})}\leq \rho_E r_k\).
+
+\item \textbf{Hybrid-line-fixed.}  This is the recommended primary method for paper-facing experiments and is the algorithm in the provided second file.  Compute the same SSN direction once.  Then test damped restored trials with \(\alpha_j=\gamma^j\), \(j=0,1,\ldots,m_{\rm ls}\).  For each \(\alpha_j\), set
+\begin{equation}
+    \bz_{k,j}^{N}=\bz_k+\alpha_j\bd_k,
+    \quad
+    u_{k,j}^{N}=\blam_k+\alpha_j t_k+\bell(\bw_k+\alpha_j s_k),
+\end{equation}
+\begin{equation}
+    \delta_{\pi,k}(\alpha_j)=\projsig(u_{k,j}^{N})-\projsig(u_k)-P_k(u_{k,j}^{N}-u_k),
+\end{equation}
+\begin{equation}
+    \bz_{k,j}^{R}=\mathfrak F(\bz_{k,j}^{N}).
+\end{equation}
+Accept the first \(j\) satisfying
+\begin{equation}
+    \norm{\delta_{\pi,k}(\alpha_j)}\leq c_\pi r_k^2,
+    \qquad
+    \norm{\Residual(\bz_{k,j}^R)}\leq \rho_N r_k.
+\end{equation}
+If no \(j\) is accepted, call EG fallback.  Record whether the accepted line-search trial is \(j=0\) or \(j>0\).
+
+\item \textbf{Hybrid-line-Armijo.}  Implement this as a diagnostic variant, not the default main method, because the fixed rule above may be too strict for small \(\alpha\).  Use the same compatibility test, but replace the fixed residual safeguard by
+\begin{equation}
+    \norm{\Residual(\bz_{k,j}^R)}\leq (1-\eta_{\rm ls}\alpha_j)\,r_k,
+    \qquad \eta_{\rm ls}\in\{10^{-4},10^{-3},10^{-2}\}.
+\end{equation}
+This variant directly tests whether the SSN direction is a descent direction for the restored residual merit.  It can accept many small-progress damped steps, so interpret it as direction-quality evidence unless later broad experiments show it is also the best solver.
+
+\item \textbf{Hybrid-line-residual-only ablation.}  Same as Hybrid-line-fixed or Hybrid-line-Armijo, but do not enforce the compatibility test.  This is not the theoretically justified method.  Use it only as an ablation to show whether the compatibility test prevents unstable steps near projector cell boundaries.
+
+\item \textbf{Hybrid-full-no-restoration ablation.}  Diagnostic only.  Try a raw multiplier update or a naive projection after the update.  If the reduced Schur complement ceases to be SPD or CG breaks down, report this as evidence that restoration is computationally important.  For this method, use small/medium problems only and allow dense/direct solves if necessary.
+
+\item \textbf{Small-scale reference solver.}  For small instances only, compute a high-accuracy reference objective using CVXPY or scipy-based convex reformulations when available.  If CVXPY is not installed, use the best objective value found across all algorithms and seeds as the reference.  This is for objective-gap validation, not for large-scale timing.
+\end{enumerate}
+
+\subsection{Linear algebra requirements}
+Use the restored feasible multiplier to form
+\begin{equation}
+    W_k=\sum_{i=1}^n \lambda_{k,i}\nabla^2 \ell_i(\bw_k),
+    \qquad
+    B_k=\nabla \bell(\bw_k).
+\end{equation}
+Use the reduced Schur complement
+\begin{equation}
+    M_k=W_k+\mu_k I+\mu_k^{-1}B_kP_kB_k^T.
+\end{equation}
+Solve the reduced system by CG using Hessian-vector products, \(Bv\), \(B^Tv\), and blockwise applications of \(P_k\).  Do not form the full \((d+n)\times(d+n)\) Newton matrix except in unit tests or small diagnostics.  Log the number of CG iterations and the achieved linear residual.
+
+\subsection{Numerical forcing and fallback-status requirements}
+Preserve the theoretical inexact Newton forcing condition
+\begin{equation}
+    \|(J_{k,P_k}+\mu_k I)\bd_k+\Residual(\bz_k)\|
+    \leq \eta_{\rm N} r_k^2.
+\end{equation}
+The implementation must log the absolute linear residual, the theoretical
+bound \(\eta_{\rm N}r_k^2\), and the theoretical ratio.  The accepted
+implementation also uses an explicit double-precision numerical floor:
+\[
+    \|(J_{k,P_k}+\mu_k I)\bd_k+\Residual(\bz_k)\|
+    \leq
+    \max\{\eta_{\rm N} r_k^2,\epsilon_{\rm force}\},
+    \qquad
+    \epsilon_{\rm force}=10^{-12}.
+\]
+This floor is now part of the default algorithmic setting.  It is not a
+replacement for the theoretical diagnostic: always preserve the original
+\(\eta_{\rm N}r_k^2\) bound and ratio as trace columns, and additionally log
+the effective bound, effective ratio, and a Boolean flag indicating whether
+the floor was active.  Near the strict target \(r_k\approx 10^{-12}\), the
+theoretical bound can be near \(10^{-24}\), below attainable double-precision
+accuracy; the floor prevents terminal SSN directions from being rejected only
+because of roundoff-level linear residuals.
+
+Historical near-tie diagnostics showed that \(\epsilon_{\rm force}=10^{-16}\)
+was too conservative for the hard top-5\% near-tie example, while
+\(10^{-14}\), \(10^{-13}\), and \(10^{-12}\) all reached the \(10^{-12}\)
+target.  The project default is therefore \(\epsilon_{\rm force}=10^{-12}\).
+The old experiment \(\eta_N=10^8\) should remain only as an ablation showing
+that terminal forcing was the issue; it is not the preferred default because
+it globally relaxes the theoretical forcing parameter.
+
+The EG fallback trace should also distinguish successful macro reduction from
+budget exhaustion.  It is acceptable to keep \code{event\_type=EG\_FALLBACK}
+for plotting, but add an auxiliary status such as
+\code{EG\_FALLBACK\_SUCCESS} versus \code{EG\_FALLBACK\_MAX\_INNER}, or an
+equivalent Boolean/status field, before making paper-final claims about how
+often EG fallback achieves its requested reduction.
+
+\section{Implementation checklist}
+Codex must produce modular code, not a one-off script.  Use Python with NumPy/SciPy; use JAX, PyTorch, or autograd only if already convenient in the repository.  The required modules are:
+\begin{enumerate}[leftmargin=*]
+\item \code{projection.py}: permutahedron projection by sorting plus PAVA; active block extraction; application of the blockwise HS-Jacobian \(P_k\); validation utilities.
+\item \code{losses.py}: squared loss and logistic loss objects with value, per-sample losses, gradient matrix actions, and Hessian-vector products.
+\item \code{spectral.py}: spectral weight generators and objective/residual evaluation.
+\item \code{algorithms.py}: EG-only, Hybrid-full, Hybrid-line-fixed, Hybrid-line-Armijo, residual-only ablation, and no-restoration ablation.
+\item \code{experiments.py}: configuration grid, seed management, time limits, and batch execution.
+\item \code{plotting.py}: all plots listed in Section~\ref{sec:figures}.
+\item \code{tables.py}: summary tables in CSV and LaTeX.
+\item \code{write_numerical_section.py}: generate a draft \code{numerical_section.tex} with tables, figure captions, and a short evidence-based discussion.
+\end{enumerate}
+
+\section{Correctness tests that must be run before experiments}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Projection tests.}  For \(n\leq 20\), compare the permutahedron projector against a generic constrained quadratic solver if available.  Check feasibility, KKT residual, and nonexpansiveness.
+\item \textbf{HS-Jacobian tests.}  For random \(u\) away from active-cell boundaries, verify
+\(\Pi(u+h)-\Pi(u)-P h=O(\norm{h}^2)\) or numerically zero for small \(h\) that stays in the same affine cell.
+\item \textbf{Residual tests.}  Check residual dimensions and finite-difference consistency for the smooth blocks.
+\item \textbf{Schur SPD tests.}  At restored iterates, verify \(v^TM_kv>0\) for random \(v\) and that CG converges.  Compare one small dense solve with the matrix-free CG direction.
+\item \textbf{Loss tests.}  For squared and logistic losses, compare gradients and Hessian-vector products with finite differences.
+\item \textbf{Trace tests.}  For every algorithm, verify that each outer iteration logs one and only one accepted event among \code{SSN\_FULL}, \code{LS\_FIRST}, \code{LS\_BACKTRACK}, and \code{EG\_FALLBACK}.
+\item \textbf{Adaptive-theta tests.}  Verify the three-way \(\theta\)-update
+rule, the lower/upper bounds on \(\theta\), and the scaling
+\(\mu_k=\max\{\theta_k r_k,\mu_{\rm floor}\}\) when adaptive regularization is
+enabled.  Verify that fixed-\(\mu\) ablations use \(c_\mu r_k\).
+\item \textbf{Line-search/theta interaction tests.}  For Hybrid-line methods,
+verify that each outer iteration computes one full direction, updates
+\(\theta_{k+1}\) once from that full direction, and does not update \(\theta\)
+inside the loop over \(\alpha_j\).
+\item \textbf{Forcing and EG-status tests.}  Verify that the logged linear
+forcing ratio matches
+\(\|(J+\mu I)d+R\|/(\eta_N r_k^2)\), and that EG fallback logs whether the
+macro reduction target was reached or the inner budget was exhausted.
+\end{enumerate}
+
+\section{Problem families}
+Run mandatory synthetic problems first.  Real data are optional and should not block the synthetic study.
+
+\subsection{Synthetic squared-loss problems}
+Use
+\begin{equation}
+    \ell_i(\bw)=\frac12(a_i^T\bw-b_i)^2 + \frac{\lambda_{\rm reg}}{2}\norm{\bw}^2,
+    \qquad \lambda_{\rm reg}\in\{10^{-6},10^{-4},10^{-2}\}.
+\end{equation}
+Generate \(A\in\R^{n\times d}\), \(w_{\rm true}\), and \(b=Aw_{\rm true}+\epsilon+\hbox{outliers}\).  Control the following factors:
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Conditioning:} approximate condition numbers \(\kappa(A)\in\{1,10^2,10^4\}\).
+\item \textbf{Outlier fraction:} \(p_{\rm out}\in\{0,0.05,0.10\}\), with large noise added to outlier responses.
+\item \textbf{Tie/cutoff severity:} create duplicated or nearly duplicated samples/losses with noise levels \(\tau_{\rm tie}\in\{0,10^{-10},10^{-8},10^{-6},10^{-4},10^{-2}\}\).  This factor is crucial for testing compatibility failure and the usefulness of line-search.
+\end{enumerate}
+
+\subsection{Synthetic logistic-loss problems}
+Use
+\begin{equation}
+    \ell_i(\bw)=\log(1+\exp(-y_i a_i^T\bw)) + \frac{\lambda_{\rm reg}}{2}\norm{\bw}^2,
+    \qquad y_i\in\{-1,+1\}.
+\end{equation}
+Generate labels from \(\operatorname{sign}(Aw_{\rm true}+\epsilon)\), with optional label flips \(p_{\rm flip}\in\{0,0.05,0.10\}\).  Use stable logistic evaluations to avoid overflow.
+
+\subsection{Spectral weights}
+For every problem family, run the following spectra:
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Uniform ERM:} \(\sigma_i=1/n\).  This is a sanity check; the nonsmooth ordering structure should be inactive or benign.
+\item \textbf{Maximum loss:} \(\sigma_1=1\), \(\sigma_{i>1}=0\).  This is the most nonsmooth tail case.
+\item \textbf{Average top-\(k\):} \(\sigma_i=1/k\) for \(i\leq k\), otherwise zero, with \(k/n\in\{0.01,0.05,0.10,0.20\}\).
+\item \textbf{CVaR-like finite tail:} same as top-\(k\), with \(k=\lceil (1-\alpha)n\rceil\), \(\alpha\in\{0.90,0.95,0.99\}\).
+\item \textbf{Smoothly decaying spectrum:} \(\sigma_i\propto \exp(-\beta(i-1)/(n-1))\), \(\beta\in\{1,5,10\}\).
+\item \textbf{Piecewise spectrum:} three plateaus, e.g. top 5\%, next 15\%, remaining 80\%, with decreasing weights normalized to sum one.
+\end{enumerate}
+
+\subsection{Problem sizes}
+Use the following staged design.  Stop expanding only when the mandatory smaller stage is correct.
+\begin{center}
+\begin{tabular}{llll}
+\toprule
+Stage & Purpose & \(n\) & \(d\) \\
+\midrule
+S0 & unit/reference validation & 50, 100, 200 & 5, 10, 20 \\
+S1 & mechanism plots & 500, 1000 & 20, 50 \\
+S2 & main comparison & 2000, 5000, 10000 & 50, 100 \\
+S3 & scaling stress test & 20000, 50000, 100000 & 100, 200, 500 \\
+\bottomrule
+\end{tabular}
+\end{center}
+For S3, use time limits and skip dense/direct-solve methods.  It is acceptable to report partial scaling if memory or runtime becomes limiting.
+
+\section{Parameter defaults and tuning grid}
+Use these defaults first:
+\begin{equation}
+    \rho_E=0.5,
+    \quad \rho_N=0.9,
+    \quad \theta_0=1,
+    \quad \underline\theta=10^{-3},
+    \quad \overline\theta=10^3,
+    \quad \mu_{\rm floor}=10^{-16},
+    \quad \eta_N=1,
+    \quad \epsilon_{\rm force}=10^{-12},
+\end{equation}
+\begin{equation}
+    \alpha_1=10^{-4},
+    \quad \alpha_2=10^{-2},
+    \quad \beta_0=0.5,
+    \quad \beta_1=2,
+    \quad \beta_2=10,
+\end{equation}
+\begin{equation}
+    c_\pi=1,
+    \quad \gamma=0.5,
+    \quad m_{\rm ls}=10,
+    \quad \bar\gamma_{\rm EG}=1,
+    \quad \theta_{\rm EG}=0.5,
+    \quad \nu_{\rm EG}=0.9.
+\end{equation}
+The recommended primary configuration is
+\begin{equation}
+    \texttt{method}=\texttt{Hybrid-line-fixed},\quad
+    \texttt{use\_adaptive\_theta}=\texttt{true},\quad
+    \rho_N=0.9,\quad
+    \rho_E=0.5,\quad
+    \eta_N=1,\quad
+    \epsilon_{\rm force}=10^{-12}.
+\end{equation}
+Use \(\rho_E=0.8\) as a loose-EG diagnostic if desired, but do not make
+\(\rho_E=0.9\) or \(0.95\) the default without broader evidence.  The current
+near-tie diagnostic shows adaptive \(\theta\) can still converge at those
+larger values, while fixed \(\theta=10\) can fail because EG fallback is
+allowed to stop too early.
+Stopping rules:
+\begin{equation}
+    \norm{\Residual(\bz_k)}\leq 10^{-12}
+    \quad\hbox{or}\quad
+    \hbox{time limit reached}.
+\end{equation}
+Use this absolute tolerance for paper-facing runs unless a later experiment
+explicitly declares a looser smoke-test tolerance.
+
+Tuning grid for sensitivity:
+\begin{equation}
+    c_\pi\in\{10^{-2},10^{-1},1,10,10^2\},
+    \quad
+    \gamma\in\{0.25,0.5,0.8\},
+    \quad
+    m_{\rm ls}\in\{5,10,20\},
+\end{equation}
+\begin{equation}
+    \rho_N\in\{0.1,0.3,0.5,0.8,0.9\},
+    \quad
+    \theta_0\in\{0.1,1,10\}.
+\end{equation}
+As an ablation against adaptive regularization, also run fixed rules
+\begin{equation}
+    \mu_k\in\{0.1r_k,r_k,10r_k\}.
+\end{equation}
+For numerical-forcing diagnostics, compare the default
+\(\epsilon_{\rm force}=10^{-12}\) against smaller floors such as
+\(10^{-16},10^{-14},10^{-13}\) and against the legacy loose-\(\eta_N\)
+ablation.  Do not tune this on every large instance.
+Do not tune on every large instance.  Tune on S1 mechanism problems, fix a default, then run S2/S3.
+
+\section{Trace fields that must be logged}
+Every method must write a per-iteration CSV with at least the following columns:
+\begin{center}
+\small
+\begin{longtable}{p{0.28\textwidth}p{0.64\textwidth}}
+\toprule
+Field & Meaning \\
+\midrule
+\code{problem\_id}, \texttt{seed}, \texttt{method} & identifiers \\
+\texttt{k} & outer iteration index \\
+\code{time\_sec}, \code{cum\_time\_sec} & time for current outer iteration and cumulative time \\
+\code{residual\_norm}, \texttt{objective}, \code{objective\_gap} & primary convergence metrics \\
+\code{event\_type} & one of \code{SSN\_FULL}, \code{LS\_FIRST}, \code{LS\_BACKTRACK}, \code{EG\_FALLBACK}, \texttt{FAIL} \\
+\code{line\_search\_j}, \texttt{alpha} & \(j\) and \(\alpha=\gamma^j\); use \(j=0,\alpha=1\) for first line-search acceptance \\
+\code{full\_trial\_accepted} & true/false before line-search \\
+\code{reject\_reason\_full} & \texttt{compatibility}, \texttt{residual}, \texttt{both}, or \texttt{none} \\
+\code{compat\_norm}, \code{compat\_ratio}, \code{compat\_threshold}, \code{compat\_effective\_ratio} & compatibility norm, theory-style ratio, actual threshold \(c_\pi r_k^2+\texttt{compat\_abs\_tol}\), and stable effective ratio \\
+\code{residual\_ratio\_trial} & \(\norm{\Residual(\bz^R_{k,j})}/r_k\) \\
+\code{eg\_inner\_iters}, \code{eg\_backtracks} & EG fallback effort \\
+\code{cg\_iters}, \code{cg\_residual}, \code{hvp\_calls} & Newton linear algebra effort \\
+\code{linear\_residual\_abs}, \code{linear\_forcing\_bound}, \code{linear\_forcing\_ratio} & theoretical inexact Newton forcing diagnostics \\
+\code{linear\_forcing\_effective\_bound}, \code{linear\_forcing\_effective\_ratio}, \code{forcing\_floor\_active} & actual numerical forcing threshold, effective ratio, and floor-activity flag \\
+\code{theta\_k}, \code{mu\_k}, \code{rho\_k}, \code{theta\_next}, \code{theta\_event}, \code{use\_adaptive\_theta} & adaptive regularization diagnostics \\
+\code{eg\_fallback\_status} & whether an EG macro block reached its reduction target or stopped at the inner budget \\
+\code{projection\_calls} & number of permutahedron projections in the outer iteration \\
+\code{num\_active\_blocks}, \code{min\_sorted\_u\_gap} & projector geometry diagnostics \\
+\code{step\_norm\_w}, \code{step\_norm\_lambda} & size of accepted step \\
+\bottomrule
+\end{longtable}
+\end{center}
+
+Additionally, when a full SSN step is rejected, save a line-search profile file with rows for \(\alpha\in\{1,0.8,0.5,0.25,0.125,\ldots\}\): \(\alpha\), \(\norm{\Residual(\mathfrak F(\bz_k+\alpha\bd_k))}/r_k\), \(\norm{\delta_\pi(\alpha)}/r_k^2\), compatibility pass/fail, residual pass/fail, and accepted flag.
+
+\section{Figures to generate}
+\label{sec:figures}
+Use wall-clock time as the primary horizontal axis for performance plots.  Use outer iteration as a secondary axis for mechanism/diagnostic plots.  All figures must mark accepted line-search events and EG fallback events.
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Main convergence plot.}  \(y=\log_{10}\norm{\Residual(\bz_k)}\), \(x=\) wall-clock time.  One curve per method.  Overlay markers:
+\begin{itemize}
+\item circle: full SSN accepted or line-search accepted with \(j=0\) / \(\alpha=1\);
+\item triangle: line-search accepted with \(j>0\) / \(\alpha<1\);
+\item cross: EG fallback used.
+\end{itemize}
+Also produce the same plot versus outer iteration.
+
+\item \textbf{Objective-gap plot.}  \(y=\log_{10}\max\{R_\sigma(w_k)-R_{\rm ref},10^{-16}\}\), \(x=\) wall-clock time.  Use reference objective from the small-scale solver or the best final objective across all methods.
+
+\item \textbf{Event timeline.}  \(x=k\), \(y=\) event code, where 0=full/first LS, 1=backtracked LS, 2=EG fallback.  This plot must make it visually obvious when the algorithm transitions from EG/backtracking to terminal full SSN steps.
+
+\item \textbf{Acceptance-rate bar chart.}  For each method and problem class, show the fraction of outer iterations that are full/first-LS accepted, backtracked-LS accepted, and EG fallback.
+
+\item \textbf{Line-search profile plot.}  For representative iterations where the full step was rejected but Hybrid-line accepted a damped step, plot \(\norm{\Residual(\mathfrak F(\bz_k+\alpha\bd_k))}/r_k\) versus \(\alpha\) and separately \(\norm{\delta_\pi(\alpha)}/r_k^2\) versus \(\alpha\).  Use log-scale \(\alpha\) when helpful.  Mark the accepted \(\alpha\).
+
+\item \textbf{Compatibility scatter.}  Scatter \(x=\log_{10} r_k\), \(y=\log_{10}(\norm{\delta_\pi}/r_k^2)\), colored by event type.  Expected: successful full/terminal SSN steps should have small compatibility ratios; near ties/cutoffs should show larger ratios and more line-search or EG events.
+
+\item \textbf{Tie/cutoff severity plot.}  For \(\tau_{\rm tie}\) or margin proxy on the x-axis, show compatibility-failure rate, line-search acceptance rate, and EG-fallback rate.  This is the key figure connecting the paper's stable projector-cell theory to empirical behavior.
+
+\item \textbf{Scaling plot.}  Runtime, projection calls, CG iterations, and memory proxy versus \(n\) and \(d\).  Use wall-clock time and log-log axes for runtime.  Separate curves by method.
+
+\item \textbf{Ablation plot.}  Compare Hybrid-line-fixed, Hybrid-line-Armijo, residual-only line-search, Hybrid-full, and EG-only on near-tie and well-separated instances.  This should isolate the value of line-search, compatibility testing, and restoration.
+\end{enumerate}
+
+\section{Tables to generate}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Main performance table.}  Rows: problem family + spectrum + size.  Columns: method, success rate, final residual, final objective gap, total time, outer iterations, total projection calls, total CG iterations, total EG inner iterations, fraction full/first-LS, fraction backtracked-LS, fraction EG fallback.
+\item \textbf{Line-search mechanism table.}  For Hybrid-line-fixed and Hybrid-line-Armijo: number of full rejections, number and percentage rescued by line-search, median accepted \(\alpha\), median \(j\), median residual reduction, median compatibility ratio.
+\item \textbf{Ablation table.}  Compare restoration/no-restoration and compatibility/no-compatibility on small/medium problems.  Report SPD/CG failures if any.
+\item \textbf{Parameter sensitivity table.}  Report performance over \(c_\pi\), \(\gamma\), \(m_{\rm ls}\), \(\rho_N\), \(\theta_0\), and the fixed-\(\mu\) ablation \(\mu_k\in\{0.1r_k,r_k,10r_k\}\).  Identify the default used in the paper.
+\end{enumerate}
+
+\section{Expected empirical outcomes}
+Treat these as hypotheses, not conclusions.  If the results disagree, diagnose and report the disagreement.
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{EG-only should be robust but slow.}  It should show stable linear-like residual reduction but require many projection calls and long wall-clock time on medium/large problems.
+\item \textbf{Hybrid-full should be excellent after projector-cell identification.}  On well-separated instances, Hybrid-full and Hybrid-line should behave similarly because \(j=0\) is accepted most of the time in the terminal phase.
+\item \textbf{Hybrid-line should reduce EG fallback in the mid-stage.}  On near-tie or near-cutoff instances, the full step may fail compatibility or the residual safeguard.  A smaller restored step should often pass, producing \code{LS\_BACKTRACK} events and reducing expensive EG fallback calls.
+\item \textbf{Hybrid-line-fixed may be too strict for very small \(\alpha\).}  Because it requires \(\norm{\Residual}\leq \rho_N r_k\) independent of \(\alpha\), it may reject descent steps that are useful but not large enough.  Hybrid-line-Armijo should reveal whether the direction is genuinely descent even when the fixed residual rule rejects it.
+\item \textbf{Compatibility testing should matter near cell boundaries.}  The residual-only line-search ablation may look faster on easy instances, but it should be less reliable near ties/cutoffs and may show residual spikes or unstable active-block changes.
+\item \textbf{Restoration should matter computationally.}  The restored variants should preserve feasible multipliers and SPD Schur complements.  The no-restoration ablation may need indefinite/direct solves, break CG, or become less stable.
+\item \textbf{Tail-heavy spectra should be harder.}  Maximum loss, CVaR \(\alpha=0.99\), and top-1\% should produce more ties/cutoff sensitivity and therefore more line-search/EG events than smoother spectra.
+\item \textbf{Scale should favor matrix-free SSN when CG is controlled.}  For large \(d\), methods using HVPs and the reduced Schur complement should scale better than dense or generic reference solvers.
+\end{enumerate}
+
+\section{What to do if expectations fail}
+\begin{enumerate}[leftmargin=*]
+\item If all SSN variants fail early, verify projection, HS-Jacobian, restoration, Schur complement, and CG solve using the tests in Section 5.
+\item If Hybrid-line-fixed almost never accepts \(j>0\), run the Hybrid-line-Armijo variant.  Plot the line-search profiles to determine whether the direction is descent but the fixed \(\rho_N\) rule is too strict.
+\item If the compatibility test is always failing, sweep \(c_\pi\), check scaling of \(r_k^2\), inspect \(\delta_\pi(\alpha)\), and verify that \(P_k\) is computed from the same sorted projector cell used in the projection.
+\item If many SSN directions are rejected by the inexact Newton forcing test
+near \(r_k\approx 10^{-12}\), inspect \code{linear\_residual\_abs},
+\code{linear\_forcing\_bound}, \code{linear\_forcing\_ratio},
+\code{linear\_forcing\_effective\_bound},
+\code{linear\_forcing\_effective\_ratio}, and
+\code{forcing\_floor\_active}.  Do not remove the theoretical
+\(\eta_Nr_k^2\) diagnostic.  The current implementation uses the stable
+acceptance rule
+\[
+    \code{linear\_residual\_abs}\leq
+    \max\{\eta_N r_k^2,\epsilon_{\rm force}\},
+    \qquad \epsilon_{\rm force}=10^{-12},
+\]
+and keeps the original \(\eta_Nr_k^2\) ratio as a diagnostic.  If a paper run
+requires a pure-theory comparison without this floor, run it as an explicit
+ablation and label it separately.
+\item If \(\theta_k\) frequently saturates at \(\overline\theta\), inspect
+\code{rho\_k}, \code{mu\_k}, and \code{theta\_event}.  Compare against the
+fixed-\(\mu\) ablations \(\mu_k\in\{0.1r_k,r_k,10r_k\}\), and do not claim
+clean terminal SSN behavior until the saturation is understood.
+\item If EG-only beats Hybrid-line on small problems, separate algorithmic overhead from asymptotic behavior.  Report that small dense problems do not justify SSN overhead, then check medium/large cases.
+\item If terminal quadratic decrease is not visible, check CG forcing accuracy, \(\mu_k\asymp r_k\), active-cell stability, and whether the problem solution lies near a projector-cell boundary.
+\item If no-restoration performs well, still report SPD/CG diagnostics.  The theoretical value of restoration is feasibility and SPD structure; the experiment should measure whether that advantage appears in practice.
+\end{enumerate}
+
+\section{Current reproducibility notes}
+As of 2026-05-31, the code defaults are
+\code{use\_adaptive\_theta=true}, \(\eta_N=1\), \(\rho_E=0.5\),
+\(\rho_N=0.9\), \(\epsilon_{\rm force}=10^{-12}\),
+\code{compat\_abs\_tol=10^{-12}}, and the absolute target \(10^{-12}\).
+The older run under \code{full\_exp\_line/adaptive\_theta\_default} is a useful
+historical diagnostic, but it predates the current \(\rho_N=0.9\) and forcing
+floor defaults and is not automatically a final paper run.
+
+The near-tie forcing-floor diagnostic is stored under
+\code{full\_exp\_line/near\_tie\_top05\_diagnostics}.  The reusable entrypoint is
+\code{run\_forcing\_floor\_sensitivity.py}; it reuses existing floor traces
+when present and writes
+\code{results/raw/forcing\_floor\_grid\_traces.csv},
+\code{results/summary/forcing\_floor\_grid\_summary.csv}, and
+\code{figures/forcing\_floor\_sensitivity\_convergence.\{png,pdf\}}.
+This diagnostic showed that the default floor \(10^{-12}\) reaches the
+\(10^{-12}\) target on the selected near-tie top-5\% case, while the
+\(10^{-16}\) floor stalls above the target.  The legacy \(\eta_N=10^8\) curve
+is retained only as an ablation indicating that terminal linear forcing was the
+bottleneck; it is not the preferred default.
+
+Before a future paper-grade rerun, inspect:
+\begin{enumerate}[leftmargin=*]
+\item the chosen fresh output directory's \code{run\_config.json} and
+\code{manifest.json};
+\item \code{results/summary/main\_performance.csv}, especially
+\code{theory\_forcing\_fail\_rows},
+\code{effective\_forcing\_fail\_rows}, and
+\code{forcing\_floor\_active\_rows};
+\item \code{results/raw/traces.csv}, especially
+\code{linear\_forcing\_ratio},
+\code{linear\_forcing\_effective\_ratio}, \code{forcing\_floor\_active},
+\code{eg\_fallback\_status}, \code{theta\_k}, \code{rho\_k}, and
+\code{theta\_event}.
+\end{enumerate}
+Do not cite pre-adaptive outputs, outputs from interrupted reruns, or old
+\(\rho_N=0.5\) snapshots as evidence for the current default.  If the only
+goal is to continue diagnostics, the current code is runnable.  If the goal is
+a final numerical section, rerun the chosen suite into a fresh output directory,
+then report both the theoretical and effective forcing diagnostics and discuss
+adaptive-theta saturation if it appears.
+
+\section{Output artifacts}
+Codex must produce the following artifacts under the chosen output directory
+inside \code{full\_exp\_line}:
+\begin{enumerate}[leftmargin=*]
+\item \code{results/raw/*.csv}: raw per-iteration logs.
+\item \code{results/summary/*.csv}: aggregated summary tables.
+\item \code{figures/*.pdf} and \code{figures/*.png}: all figures listed above.
+\item \code{tables/*.tex}: LaTeX tables using \texttt{booktabs}.
+\item \code{numerical\_section.tex}: a draft section that can be inserted into the paper.  It must describe problem generation, baselines, parameters, metrics, results, and limitations.  Do not claim theory not supported by the experiments.
+\item \code{README.md}: exact commands to reproduce all results, expected runtime, software versions, and hardware information.
+\end{enumerate}
+
+\section{Suggested structure of the final numerical section}
+The generated \code{numerical\_section.tex} should have the following outline:
+\begin{enumerate}[leftmargin=*]
+\item Experimental setup: problem families, spectra, algorithms, parameter defaults, stopping criteria, and hardware.
+\item Correctness validation: projector/HS-Jacobian/Schur tests and small reference-solver comparisons.
+\item Main performance comparison: residual and objective gap versus wall-clock time.
+\item Line-search mechanism study: how often full rejected SSN directions are rescued by line-search; first versus non-first line-search acceptances; EG fallback frequency.
+\item Projector geometry study: ties/cutoffs, compatibility ratios, active blocks, and relation to fallback/backtracking.
+\item Ablation study: restoration, compatibility test, residual-only line-search, Armijo line-search.
+\item Scaling study: runtime, projection calls, CG iterations, and memory proxy versus \(n,d\).
+\item Summary of empirical findings and limitations.
+\end{enumerate}
+
+\section{Minimum success criterion}
+The experiment suite is acceptable only if it can answer these questions with plots and tables:
+\begin{enumerate}[leftmargin=*]
+\item Is Hybrid-line faster than EG-only and Hybrid-full on at least some near-tie/cutoff regimes?
+\item When full SSN is rejected, how often is the same direction accepted after line-search?
+\item Are accepted line-search steps mostly \(j=0\) or genuinely backtracked \(j>0\)?
+\item How often does the method fall back to EG, and at which residual levels?
+\item Does the compatibility ratio explain SSN rejection/backtracking behavior?
+\item Does restoration improve SPD/CG reliability or total runtime?
+\item How do the conclusions change with spectrum type, problem scale, conditioning, and tie severity?
+\end{enumerate}
+
+\end{document}
