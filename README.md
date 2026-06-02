@@ -1,5 +1,7 @@
 # Full Restored Line-search Experiments
 
+Code of Hybrid SSN.
+
 This folder is a self-contained numerical experiment bundle generated from `new_hybridssn/prompt.txt`.
 It keeps all new code and outputs under `full_exp_line`.
 
