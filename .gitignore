@@ -14,14 +14,58 @@ venv/
 _tmp*/
 _diagnostics*/
 _run_logs/
+debug.log
+*.zip
+*.tgz
+*.tar.gz
+
+# Local IDE, Jupyter, and notebook runtime state
+.codex/environments/
+.vscode/
+**/.vscode/
+.ipython/
+.ipython_shared/
+**/.jupyter_runtime/
+*.sqlite
+*.sqlite-journal
+
+# Local notebook/data/model artifacts
+*.npz
+*.pt
 
 # Generated top-level artifacts
 figures/
 tables/
 results/
+outputs/
+tmp/
+local_test/
+experiments/
+figure_data/
+*.pdf
 manifest.json
 run_config.json
 numerical_section.tex
+run_manifest_*.json
+tables_generated/
+
+# Local imported/reference worktrees and ad hoc reports
+ADMM-for-rank-based-loss-master/
+fullcode
+mechanism_diagnostics/
+mp_experiments/
+experiment_redesign_*/
+exam19_three_dataset_algorithms_*/
+exam19.md
+exam_commerce.md
+old_log.md
+ADMM_CORE_README.md
+ADMM_RECOVERY_REPORT.md
+ADMM_RIDGE_MATCHED_DIAGNOSTIC_REPORT.md
+CODEX_HANDOFF_*.md
+admm_core_readable.py
+admm_warm.md
+codex-reset.ps1
 
 # Experiment output directories
 adaptive_theta*/
@@ -40,6 +84,9 @@ small_diagnostics_plots/
 small_diagnostics_unbounded_eg/
 stress_case_try*/
 candidate_selection_experiments/outputs/
+candidate_selection_experiments/*.py
+candidate_selection_experiments/*.sh
+tests/
 
 # Keep curated reports even when their output directories are ignored.
 failure_tuning_20260531/*
