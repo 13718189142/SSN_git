@@ -96,7 +96,7 @@ class SpectralProblem:
 
     def objective(self, w: Array) -> float:
         losses_desc = np.sort(self.losses(w))[::-1]
-        return float(self.sigma @ losses_desc)
+        return float(self.sigma @ losses_desc + self.loss.ridge_value(w))
 
     def residual_parts(self, w: Array, lam: Array) -> tuple[Array, Array, ProjectionResult]:
         losses = self.losses(w)

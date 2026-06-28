@@ -22,6 +22,7 @@ METHOD_LABELS = {
     "hybrid_line_fixed": "Hybrid-line-fixed",
     "hybrid_line_armijo": "Hybrid-line-Armijo",
     "hybrid_line_residual_only": "Residual-only LS",
+    "hybrid_line_compat_only": "Compatibility-only LS",
     "hybrid_no_restoration": "No-restoration",
 }
 
@@ -31,6 +32,7 @@ MAIN_METHODS = [
     "hybrid_line_fixed",
     "hybrid_line_armijo",
     "hybrid_line_residual_only",
+    "hybrid_line_compat_only",
     "hybrid_no_restoration",
 ]
 
@@ -50,6 +52,11 @@ class ProblemSpec:
     tau_tie: float = 1e-6
     reg: float = 1e-6
     methods: tuple[str, ...] = tuple(MAIN_METHODS)
+
+
+def without_quadratic_regularization(specs: Iterable[ProblemSpec]) -> list[ProblemSpec]:
+    """Return the same experiment specs for the unregularized theory model."""
+    return [replace(spec, reg=0.0) for spec in specs]
 
 
 def build_problem(spec: ProblemSpec) -> SpectralProblem:
@@ -96,6 +103,7 @@ def default_specs(suite: str = "default") -> list[ProblemSpec]:
         "hybrid_line_fixed",
         "hybrid_line_armijo",
         "hybrid_line_residual_only",
+        "hybrid_line_compat_only",
     )
     core = [
         ProblemSpec(
@@ -142,6 +150,8 @@ def default_specs(suite: str = "default") -> list[ProblemSpec]:
     ]
     if suite == "quick":
         return core[:2]
+    if suite == "quick_no_ridge":
+        return without_quadratic_regularization(core[:2])
 
     tie_methods = line_ablation_methods
     tie_sweep = [
@@ -180,8 +190,10 @@ def default_specs(suite: str = "default") -> list[ProblemSpec]:
     ]
     if suite == "default":
         return core + tie_sweep + scaling
+    if suite == "default_no_ridge":
+        return without_quadratic_regularization(core + tie_sweep + scaling)
 
-    if suite == "paper":
+    if suite in {"paper", "paper_no_ridge"}:
         paper_tie_sweep = [
             ProblemSpec(
                 f"s1_tie_tau_{str(tau).replace('-', 'm').replace('.', 'p')}",
@@ -307,7 +319,10 @@ def default_specs(suite: str = "default") -> list[ProblemSpec]:
                 methods=all_methods,
             )
         ]
-        return core + paper_tie_sweep + spectral_stress + multi_seed + paper_scaling + restoration_stress
+        paper_specs = core + paper_tie_sweep + spectral_stress + multi_seed + paper_scaling + restoration_stress
+        if suite == "paper_no_ridge":
+            return without_quadratic_regularization(paper_specs)
+        return paper_specs
 
     extended = [
         ProblemSpec(
@@ -343,11 +358,11 @@ def default_specs(suite: str = "default") -> list[ProblemSpec]:
 
 
 def default_params(suite: str = "default") -> AlgorithmParams:
-    if suite == "quick":
+    if suite in {"quick", "quick_no_ridge"}:
         return AlgorithmParams(max_outer=40, max_inner=1000, time_limit=45.0, tol=1e-12, rho_E=0.5, rho_N=0.9, forcing_abs_floor=1e-12)
-    if suite == "paper":
+    if suite in {"paper", "paper_no_ridge"}:
         return AlgorithmParams(max_outer=90, max_inner=1800, time_limit=90.0, tol=1e-12, rho_E=0.5, rho_N=0.9, forcing_abs_floor=1e-12)
-    if suite == "extended":
+    if suite in {"extended", "extended_no_ridge"}:
         return AlgorithmParams(max_outer=120, max_inner=3000, time_limit=240.0, tol=1e-12, rho_E=0.5, rho_N=0.9, forcing_abs_floor=1e-12)
     return AlgorithmParams(max_outer=80, max_inner=2000, time_limit=120.0, tol=1e-12, rho_E=0.5, rho_N=0.9, forcing_abs_floor=1e-12)
 

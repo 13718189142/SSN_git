@@ -24,17 +24,42 @@ class BaseLoss:
     def d(self) -> int:
         return int(self.A.shape[1])
 
-    def losses(self, w: Array) -> Array:  # pragma: no cover - abstract
+    def base_losses(self, w: Array) -> Array:  # pragma: no cover - abstract
         raise NotImplementedError
 
-    def grad_matrix(self, w: Array) -> Array:  # pragma: no cover - abstract
+    def base_grad_matrix(self, w: Array) -> Array:  # pragma: no cover - abstract
         raise NotImplementedError
+
+    def base_hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    def ridge_value(self, w: Array) -> float:
+        w = np.asarray(w, dtype=float)
+        return 0.5 * float(self.reg) * float(w @ w)
+
+    def ridge_grad(self, w: Array) -> Array:
+        return float(self.reg) * np.asarray(w, dtype=float)
+
+    def ridge_hessian_matvec(self, v: Array) -> Array:
+        return float(self.reg) * np.asarray(v, dtype=float)
+
+    def losses(self, w: Array) -> Array:
+        """Return the unregularized sample losses used by the spectral term."""
+        return self.base_losses(w)
+
+    def regularized_losses(self, w: Array) -> Array:
+        """Compatibility helper for the old split-ridge convention."""
+        return self.base_losses(w) + self.ridge_value(w)
+
+    def grad_matrix(self, w: Array) -> Array:
+        """Rows are gradients of the unregularized sample losses."""
+        return self.base_grad_matrix(w)
 
     def weighted_grad(self, w: Array, lam: Array) -> Array:
-        return self.grad_matrix(w).T @ lam
+        return self.base_grad_matrix(w).T @ lam + self.ridge_grad(w)
 
-    def hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:  # pragma: no cover - abstract
-        raise NotImplementedError
+    def hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:
+        return self.base_hessian_weighted_matvec(w, lam, v) + self.ridge_hessian_matvec(v)
 
     def hessian_weighted_dense(self, w: Array, lam: Array) -> Array:
         eye = np.eye(self.d)
@@ -53,20 +78,20 @@ class SquaredLoss(BaseLoss):
         if self.A.shape[0] != self.b.size:
             raise ValueError("A and b have incompatible dimensions")
 
-    def losses(self, w: Array) -> Array:
+    def base_losses(self, w: Array) -> Array:
         w = np.asarray(w, dtype=float)
         residual = self.A @ w - self.b
-        return 0.5 * residual**2 + 0.5 * self.reg * float(w @ w)
+        return 0.5 * residual**2
 
-    def grad_matrix(self, w: Array) -> Array:
+    def base_grad_matrix(self, w: Array) -> Array:
         w = np.asarray(w, dtype=float)
         residual = self.A @ w - self.b
-        return residual[:, None] * self.A + self.reg * w[None, :]
+        return residual[:, None] * self.A
 
-    def hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:
+    def base_hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:
         _ = w
         Av = self.A @ v
-        return self.A.T @ (lam * Av) + self.reg * float(np.sum(lam)) * v
+        return self.A.T @ (lam * Av)
 
 
 @dataclass
@@ -82,23 +107,23 @@ class LogisticLoss(BaseLoss):
             raise ValueError("A and y have incompatible dimensions")
         self.y = np.where(self.y >= 0, 1.0, -1.0)
 
-    def losses(self, w: Array) -> Array:
+    def base_losses(self, w: Array) -> Array:
         w = np.asarray(w, dtype=float)
         yz = self.y * (self.A @ w)
-        return -log_expit(yz) + 0.5 * self.reg * float(w @ w)
+        return -log_expit(yz)
 
-    def grad_matrix(self, w: Array) -> Array:
+    def base_grad_matrix(self, w: Array) -> Array:
         w = np.asarray(w, dtype=float)
         yz = self.y * (self.A @ w)
         coeff = -self.y * expit(-yz)
-        return coeff[:, None] * self.A + self.reg * w[None, :]
+        return coeff[:, None] * self.A
 
-    def hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:
+    def base_hessian_weighted_matvec(self, w: Array, lam: Array, v: Array) -> Array:
         yz = self.y * (self.A @ w)
         p = expit(yz)
         weights = p * (1.0 - p)
         Av = self.A @ v
-        return self.A.T @ (lam * weights * Av) + self.reg * float(np.sum(lam)) * v
+        return self.A.T @ (lam * weights * Av)
 
 
 def _conditioned_matrix(n: int, d: int, kappa: float, rng: np.random.Generator) -> Array:
@@ -184,4 +209,3 @@ def make_logistic_loss(
     A, y = apply_tie_pattern(A, y, tau_tie, rng)
     y = np.where(y >= 0, 1.0, -1.0)
     return LogisticLoss(A=A, y=y, reg=reg), w_true
-

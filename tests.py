@@ -147,8 +147,8 @@ def loss_tests(rng: np.random.Generator) -> list[dict[str, object]]:
         lam = np.ones(loss.n) / loss.n
         eps = 1e-6
         grad = loss.weighted_grad(w, lam)
-        obj_plus = float(lam @ loss.losses(w + eps * v))
-        obj_minus = float(lam @ loss.losses(w - eps * v))
+        obj_plus = float(lam @ loss.losses(w + eps * v) + loss.ridge_value(w + eps * v))
+        obj_minus = float(lam @ loss.losses(w - eps * v) + loss.ridge_value(w - eps * v))
         fd = (obj_plus - obj_minus) / (2 * eps)
         rows.append(_record(f"{loss_name}_gradient_fd", abs(fd - grad @ v) < 2e-5, abs(fd - grad @ v)))
         hv = loss.hessian_weighted_matvec(w, lam, v)
@@ -156,6 +156,47 @@ def loss_tests(rng: np.random.Generator) -> list[dict[str, object]]:
         gm = loss.weighted_grad(w - eps * v, lam)
         fd_hv = (gp - gm) / (2 * eps)
         rows.append(_record(f"{loss_name}_hvp_fd", np.linalg.norm(fd_hv - hv) < 2e-5, np.linalg.norm(fd_hv - hv)))
+    return rows
+
+
+def ridge_convention_tests(rng: np.random.Generator) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for loss_name, maker in [("squared", make_squared_loss), ("logistic", make_logistic_loss)]:
+        loss, _ = maker(40, 6, int(rng.integers(1000)), reg=1e-4)
+        sigma = make_spectrum("topk", loss.n, 0.2)
+        problem = SpectralProblem(f"{loss_name}_ridge_convention", loss, sigma, 123)
+        w = rng.normal(size=loss.d) * 0.2
+        lam = problem.restored_lambda(w, sigma.copy()).value
+        base = loss.losses(w)
+        ridge = loss.ridge_value(w)
+        split_losses = base + ridge
+        explicit_obj = problem.objective(w)
+        split_obj = float(sigma @ np.sort(split_losses)[::-1])
+        rows.append(
+            _record(
+                f"{loss_name}_explicit_ridge_objective_matches_split",
+                abs(explicit_obj - split_obj) <= 1e-12 * max(1.0, abs(split_obj)),
+                abs(explicit_obj - split_obj),
+            )
+        )
+        r1, r2, _ = problem.residual_parts(w, lam)
+        split_grad_matrix = loss.grad_matrix(w) + loss.ridge_grad(w)[None, :]
+        split_r1 = split_grad_matrix.T @ lam
+        split_r2 = lam - problem.project_lambda(lam + split_losses).value
+        rows.append(
+            _record(
+                f"{loss_name}_explicit_ridge_r1_matches_split",
+                np.linalg.norm(r1 - split_r1) <= 1e-12,
+                np.linalg.norm(r1 - split_r1),
+            )
+        )
+        rows.append(
+            _record(
+                f"{loss_name}_explicit_ridge_r2_matches_split",
+                np.linalg.norm(r2 - split_r2) <= 1e-12,
+                np.linalg.norm(r2 - split_r2),
+            )
+        )
     return rows
 
 
@@ -290,7 +331,7 @@ def trace_tests() -> list[dict[str, object]]:
 def run_all_tests(output_root: Path) -> pd.DataFrame:
     rng = np.random.default_rng(20260529)
     rows: list[dict[str, object]] = []
-    for func in [projection_tests, hs_jacobian_tests, loss_tests, residual_schur_tests]:
+    for func in [projection_tests, hs_jacobian_tests, loss_tests, ridge_convention_tests, residual_schur_tests]:
         rows.extend(func(rng))
     rows.extend(hs_candidate_projector_tests())
     rows.extend(theta_tests())

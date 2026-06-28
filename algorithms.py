@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Iterator
 import csv
 import hashlib
@@ -25,13 +25,43 @@ from .projection import (
     feasibility_violations,
     min_sorted_gap,
     multiplier_support_cuts,
+    projector_cut_geometry,
 )
 from .spectral import SpectralProblem
 
 
 Array = np.ndarray
 
-ACCEPTED_EVENTS = {"SSN_FULL", "LS_FIRST", "LS_BACKTRACK", "EG_FALLBACK", "FAIL"}
+ACCEPTED_EVENTS = {
+    "SSN_FULL",
+    "LS_FIRST",
+    "LS_BACKTRACK",
+    "EG_FALLBACK",
+    "STAGNATION_EG_OVERRIDE",
+    "PRECISION_SWITCH",
+    "FAIL",
+}
+
+ARMIJO_LINE_METHODS = {
+    "hybrid_line_armijo",
+    "hybrid_line_capped",
+    "hybrid_line_small_filter",
+    "hybrid_line_stagnation_eg",
+    "hybrid_line_precision",
+    "hybrid_line_auto",
+    "hybrid_line_auto_v2",
+}
+LINE_SEARCH_METHODS = ARMIJO_LINE_METHODS | {
+    "hybrid_line_fixed",
+    "hybrid_line_residual_only",
+    "hybrid_line_compat_only",
+}
+STAGNATION_METHODS = {
+    "hybrid_line_stagnation_eg",
+    "hybrid_line_precision",
+    "hybrid_line_auto",
+    "hybrid_line_auto_v2",
+}
 
 
 @dataclass
@@ -43,6 +73,27 @@ class AlgorithmParams:
     m_ls: int = 10
     eta_N: float = 1.0
     eta_ls: float = 1e-3
+    # Productive line-search safeguards.  They are inactive unless the
+    # corresponding line-search method is selected.
+    rho_cap: float = 0.97
+    alpha_prod: float = 2.0**-6
+    rho_small: float = 0.97
+    # Automatic stagnation detection and recovery.
+    stagnation_window: int = 20
+    stagnation_damped_fraction: float = 0.8
+    stagnation_ratio_threshold: float = 0.95
+    stagnation_target_factor: float = 10.0
+    stagnation_cooldown: int = 20
+    stagnation_eg_rho: float = 0.5
+    stagnation_strict_eg_rho: float = 0.2
+    stagnation_strict_eg_calls: int = 3
+    precision_block_ratio: float = 100.0
+    precision_compat_ratio: float = 10.0
+    precision_cg_rtol: float = 1e-11
+    precision_cg_atol: float = 1e-14
+    precision_forcing_abs_floor: float = 1e-14
+    precision_projector_tol: float = 1e-12
+    precision_max_projector_candidates: int = 256
     eg_gamma_bar: float = 1.0
     eg_theta: float = 0.5
     eg_nu: float = 0.9
@@ -57,6 +108,9 @@ class AlgorithmParams:
     beta2: float = 10.0
     mu_scale: float = 1.0
     mu_min: float = 1e-16
+    use_ssn0516_mu: bool = True
+    ssn0516_kappa0: float = 1.0
+    ssn0516_kappa_min: float = 1e-16
     tol: float = 1e-12
     secondary_tol: float = 1e-12
     max_outer: int = 80
@@ -85,6 +139,7 @@ class AlgorithmParams:
     max_projector_candidates: int = 128
     objective_ref: float | None = None
     profile_limit_per_run: int = 4
+    write_trial_log: bool = False
 
 
 @dataclass
@@ -133,7 +188,33 @@ def update_theta(theta_k: float, rho_k: float, params: AlgorithmParams) -> tuple
     return clip_theta(theta_next, params), theta_event
 
 
-def regularization_mu(rk: float, theta_k: float, params: AlgorithmParams) -> float:
+def initial_kappa(params: AlgorithmParams) -> float:
+    return float(max(params.ssn0516_kappa0, params.ssn0516_kappa_min))
+
+
+def update_ssn0516_kappa(kappa_k: float, rho_k: float, params: AlgorithmParams) -> tuple[float, str]:
+    if not math.isfinite(rho_k):
+        return float(max(25.0 * kappa_k, params.ssn0516_kappa_min)), "KAPPA_FAILSAFE"
+    if rho_k >= 1e-1:
+        return float(max(0.5 * kappa_k, params.ssn0516_kappa_min)), "KAPPA_DECREASE"
+    if rho_k >= 1e-6:
+        return float(max(1.2 * kappa_k, params.ssn0516_kappa_min)), "KAPPA_INCREASE_MILD"
+    return float(max(25.0 * kappa_k, params.ssn0516_kappa_min)), "KAPPA_INCREASE_STRONG"
+
+
+def regularization_mu(
+    rk: float,
+    theta_k: float,
+    params: AlgorithmParams,
+    *,
+    d: int | None = None,
+    kappa_k: float | None = None,
+) -> float:
+    if params.use_ssn0516_mu:
+        if d is None:
+            raise ValueError("d is required when use_ssn0516_mu=True")
+        kappa = initial_kappa(params) if kappa_k is None else float(kappa_k)
+        return float(max((float(d) / 5.0) * kappa * rk, params.mu_min))
     if params.use_adaptive_theta:
         return float(max(theta_k * rk, params.mu_min))
     return float(max(params.mu_scale * rk, params.mu_min))
@@ -371,6 +452,29 @@ def all_candidate_projectors(
     )
 
 
+def apply_hs_jacobian_fast(h: Array, result: ProjectionResult) -> Array:
+    """Apply the same HS-Jacobian as projection.apply_hs_jacobian, vectorized over blocks.
+
+    This is an implementation-only speedup. It does not import or call the
+    SSN_0516 optimizer; it just replaces the Python loop over projection blocks
+    with reduceat/repeat on the sorted coordinates.
+    """
+    h_vec = np.asarray(h, dtype=float).reshape(-1)
+    if h_vec.size != result.value.size:
+        raise ValueError("dimension mismatch in projector derivative")
+    h_sorted = h_vec[result.sorted_indices]
+    starts = np.fromiter((start for start, _ in result.blocks), dtype=np.int64)
+    ends = np.fromiter((end for _, end in result.blocks), dtype=np.int64)
+    sizes = ends - starts
+    if starts.size == 0:
+        return np.zeros_like(h_vec)
+    means = np.add.reduceat(h_sorted, starts) / sizes
+    derivative_sorted = h_sorted - np.repeat(means, sizes)
+    out = np.empty_like(derivative_sorted)
+    out[result.sorted_indices] = derivative_sorted
+    return out
+
+
 def candidate_projectors(
     problem: SpectralProblem,
     w: Array,
@@ -399,18 +503,19 @@ def compute_direction(
     projector: ProjectionResult | None = None,
     candidate_piece: str = "current",
     theta_k: float | None = None,
+    kappa_k: float | None = None,
 ) -> DirectionResult:
     """Compute the regularized reduced-Schur SSN direction by matrix-free CG."""
     r1, r2, current_proj = problem.residual_parts(w, lam)
     proj = projector if projector is not None else current_proj
-    B = problem.loss.grad_matrix(w)  # rows are sample gradients
+    B = problem.loss.grad_matrix(w)  # rows are base-loss gradients; ridge is in the Hessian/R1 terms
     d = problem.d
     theta = initial_theta(params) if theta_k is None else clip_theta(theta_k, params)
-    mu = regularization_mu(rk, theta, params)
+    mu = regularization_mu(rk, theta, params, d=d, kappa_k=kappa_k)
     hvp_calls = 0
 
     def p(v: Array) -> Array:
-        return apply_hs_jacobian(v, proj)
+        return apply_hs_jacobian_fast(v, proj)
 
     def cinv(v: Array) -> Array:
         pv = p(v)
@@ -534,8 +639,11 @@ def _trial(
         lam_trial = proj_trial.value
     else:
         lam_trial = lam_raw
+    lam_restored = proj_trial.value
+    residual_raw_trial = problem.residual_norm(w_raw, lam_raw)
+    residual_restored_trial = problem.residual_norm(w_raw, lam_restored)
     residual_trial = problem.residual_norm(w_raw, lam_trial)
-    delta_pi = proj_trial.value - direction.projection.value - apply_hs_jacobian(u_trial - u, direction.projection)
+    delta_pi = proj_trial.value - direction.projection.value - apply_hs_jacobian_fast(u_trial - u, direction.projection)
     compat_norm = float(np.linalg.norm(delta_pi))
     compat_ratio = compat_norm / max(rk * rk, 1e-300)
     threshold = compatibility_threshold(rk, params)
@@ -544,7 +652,10 @@ def _trial(
         "w": w_raw,
         "lam": lam_trial,
         "lam_raw": lam_raw,
+        "lam_restored": lam_restored,
         "residual_norm": residual_trial,
+        "raw_trial_residual_norm": residual_raw_trial,
+        "restored_trial_residual_norm": residual_restored_trial,
         "residual_ratio": residual_trial / max(rk, 1e-300),
         "compat_norm": compat_norm,
         "compat_ratio": compat_ratio,
@@ -553,7 +664,11 @@ def _trial(
         "alpha": alpha,
         "projection_calls": 1,
         "num_active_blocks": proj_trial.num_active_blocks,
+        "pava_min_block_size": min((end - start for start, end in proj_trial.blocks), default=0),
+        "pava_max_block_size": max((end - start for start, end in proj_trial.blocks), default=0),
+        "num_active_cumulative_constraints": len(active_prefix_cuts(proj_trial, tol=params.projector_tol)),
         "min_sorted_u_gap": min_sorted_gap(u_trial),
+        "restoration_correction_norm": float(np.linalg.norm(lam_raw - lam_restored)),
     }
 
 
@@ -565,6 +680,79 @@ def _reason(compat_pass: bool, residual_pass: bool) -> str:
     if not compat_pass:
         return "compatibility"
     return "residual"
+
+
+def _line_residual_pass(
+    method: str,
+    residual_trial: float,
+    rk: float,
+    alpha: float,
+    params: AlgorithmParams,
+) -> bool:
+    if method == "hybrid_line_compat_only":
+        return True
+    if method == "hybrid_line_capped":
+        armijo_bound = (1.0 - params.eta_ls * alpha) * rk
+        return residual_trial <= min(armijo_bound, params.rho_cap * rk)
+    if method == "hybrid_line_small_filter":
+        if alpha >= params.alpha_prod:
+            return residual_trial <= (1.0 - params.eta_ls * alpha) * rk
+        return residual_trial <= params.rho_small * rk
+    if method in ARMIJO_LINE_METHODS:
+        return residual_trial <= (1.0 - params.eta_ls * alpha) * rk
+    return residual_trial <= params.rho_N * rk
+
+
+def _stagnation_diagnostics(
+    residual_history: list[float],
+    event_history: list[str],
+    compat_history: list[float],
+    *,
+    rk: float,
+    r1_norm: float,
+    r2_norm: float,
+    params: AlgorithmParams,
+) -> dict[str, float | bool | str]:
+    window = max(1, int(params.stagnation_window))
+    if len(event_history) < window or len(residual_history) < window + 1:
+        return {
+            "detected": False,
+            "damped_detected": False,
+            "precision_hint": False,
+            "window_ratio": math.nan,
+            "damped_fraction": math.nan,
+            "compat_window_max": math.nan,
+            "reason": "",
+        }
+    recent_events = event_history[-window:]
+    window_ratio = rk / max(float(residual_history[-window - 1]), np.finfo(float).tiny)
+    damped_fraction = sum(event == "LS_BACKTRACK" for event in recent_events) / window
+    recent_compat = [abs(float(value)) for value in compat_history[-window:] if math.isfinite(float(value))]
+    compat_window_max = max(recent_compat, default=math.nan)
+    detected = bool(
+        rk > params.stagnation_target_factor * params.tol
+        and window_ratio > params.stagnation_ratio_threshold
+    )
+    damped_detected = bool(detected and damped_fraction >= params.stagnation_damped_fraction)
+    block_plateau = r2_norm > params.precision_block_ratio * max(r1_norm, np.finfo(float).tiny)
+    compat_unstable = bool(math.isfinite(compat_window_max) and compat_window_max > params.precision_compat_ratio)
+    precision_hint = bool(detected and (damped_detected or block_plateau or compat_unstable))
+    reasons = []
+    if damped_detected:
+        reasons.append("damped_window")
+    if detected and block_plateau:
+        reasons.append("r2_dominant")
+    if detected and compat_unstable:
+        reasons.append("compat_unstable")
+    return {
+        "detected": detected,
+        "damped_detected": damped_detected,
+        "precision_hint": precision_hint,
+        "window_ratio": float(window_ratio),
+        "damped_fraction": float(damped_fraction),
+        "compat_window_max": float(compat_window_max),
+        "reason": "+".join(reasons),
+    }
 
 
 def direction_quality_rho(problem: SpectralProblem, w: Array, lam: Array, direction: DirectionResult) -> float:
@@ -613,16 +801,82 @@ def _base_row(
         "stage": problem.metadata.get("stage", ""),
         "loss_type": problem.metadata.get("loss_type", ""),
         "spectrum": problem.metadata.get("spectrum", ""),
+        "spectrum_type": str(problem.metadata.get("spectrum", "")).split(":", 1)[0],
         "n": problem.n,
         "d": problem.d,
         "kappa": problem.metadata.get("kappa", ""),
         "tau_tie": problem.metadata.get("tau_tie", ""),
+        "lambda_reg": problem.metadata.get("reg", ""),
         "outlier_or_flip": problem.metadata.get("outlier_or_flip", ""),
     }
     return meta
 
 
-def _empty_step_fields(params: AlgorithmParams, theta_k: float | str = "", theta_next: float | str = "") -> dict[str, object]:
+def _cutoff_gap(problem: SpectralProblem, w: Array) -> float:
+    losses_desc = np.sort(problem.losses(w))[::-1]
+    if losses_desc.size <= 1:
+        return math.inf
+    spectrum = str(problem.metadata.get("spectrum", "")).lower()
+    if spectrum.startswith("topk:"):
+        frac = float(spectrum.split(":", 1)[1])
+        cutoff = max(1, int(math.ceil(frac * losses_desc.size)))
+    elif spectrum.startswith("cvar:"):
+        alpha = float(spectrum.split(":", 1)[1])
+        cutoff = max(1, int(math.ceil(max(1.0 - alpha, 1.0 / losses_desc.size) * losses_desc.size)))
+    elif spectrum in {"max_loss", "max", "maxloss"}:
+        cutoff = 1
+    else:
+        sigma = np.asarray(problem.sigma, dtype=float)
+        jumps = np.where(np.abs(np.diff(sigma)) > 1e-12 * max(1.0, float(np.linalg.norm(sigma, ord=np.inf))))[0]
+        if jumps.size == 0:
+            return float(np.min(np.abs(np.diff(losses_desc))))
+        gaps = [abs(float(losses_desc[j] - losses_desc[j + 1])) for j in jumps if j + 1 < losses_desc.size]
+        return float(min(gaps)) if gaps else math.inf
+    if cutoff <= 0 or cutoff >= losses_desc.size:
+        return math.inf
+    return abs(float(losses_desc[cutoff - 1] - losses_desc[cutoff]))
+
+
+def _state_diagnostics(problem: SpectralProblem, w: Array, lam: Array, params: AlgorithmParams) -> dict[str, object]:
+    r1, r2, proj = problem.residual_parts(w, lam)
+    feasibility = feasibility_violations(lam, problem.sigma)
+    blocks = tuple(proj.blocks)
+    block_sizes = [int(end - start) for start, end in blocks]
+    cut_geom = projector_cut_geometry(proj, tol=params.projector_tol)
+    losses_desc = np.sort(problem.losses(w))[::-1]
+    loss_gap = float(np.min(np.abs(np.diff(losses_desc)))) if losses_desc.size > 1 else math.inf
+    return {
+        "residual_block1_norm": float(np.linalg.norm(r1)),
+        "residual_block2_norm": float(np.linalg.norm(r2)),
+        "lambda_feasibility_violation": float(feasibility["max"]),
+        "lambda_min": float(np.min(lam)) if lam.size else math.nan,
+        "lambda_max": float(np.max(lam)) if lam.size else math.nan,
+        "lambda_sum": float(np.sum(lam)),
+        "pava_num_blocks": int(len(blocks)),
+        "pava_min_block_size": int(min(block_sizes)) if block_sizes else 0,
+        "pava_max_block_size": int(max(block_sizes)) if block_sizes else 0,
+        "num_active_cumulative_constraints": int(len(cut_geom["active_cuts"])),
+        "normal_cell_margin_proxy": float(_cutoff_gap(problem, w)),
+        "loss_sorted_min_gap": loss_gap,
+        "loss_sorted_cutoff_gap": float(_cutoff_gap(problem, w)),
+    }
+
+
+def _mu_strategy(params: AlgorithmParams) -> str:
+    if params.use_ssn0516_mu:
+        return "ssn0516_kappa_residual"
+    if params.use_adaptive_theta:
+        return "adaptive_theta_residual"
+    return "fixed_scale_residual"
+
+
+def _empty_step_fields(
+    params: AlgorithmParams,
+    theta_k: float | str = "",
+    theta_next: float | str = "",
+    kappa_mu_k: float | str = "",
+    kappa_mu_next: float | str = "",
+) -> dict[str, object]:
     return {
         "line_search_j": "",
         "alpha": "",
@@ -632,7 +886,13 @@ def _empty_step_fields(params: AlgorithmParams, theta_k: float | str = "", theta
         "compat_ratio": "",
         "compat_threshold": "",
         "compat_effective_ratio": "",
+        "residual_test_passed": "",
         "residual_ratio_trial": "",
+        "full_trial_residual_norm": "",
+        "raw_trial_residual_norm": "",
+        "restored_trial_residual_norm": "",
+        "residual_ratio_after_step": "",
+        "best_residual_so_far": "",
         "eg_inner_iters": 0,
         "eg_backtracks": 0,
         "eg_fallback_status": "",
@@ -649,10 +909,26 @@ def _empty_step_fields(params: AlgorithmParams, theta_k: float | str = "", theta
         "forcing_floor_active": "",
         "hvp_calls": 0,
         "projection_calls": 0,
+        "projection_calls_total": "",
+        "candidate_tests": 0,
+        "candidate_tests_total": "",
         "num_active_blocks": "",
+        "pava_num_blocks": "",
+        "pava_min_block_size": "",
+        "pava_max_block_size": "",
+        "num_active_cumulative_constraints": "",
         "min_sorted_u_gap": "",
+        "loss_sorted_min_gap": "",
+        "loss_sorted_cutoff_gap": "",
+        "normal_cell_margin_proxy": "",
         "step_norm_w": "",
         "step_norm_lambda": "",
+        "newton_direction_norm": "",
+        "restoration_correction_norm": "",
+        "lambda_feasibility_violation": "",
+        "lambda_min": "",
+        "lambda_max": "",
+        "lambda_sum": "",
         "termination_reason": "",
         "spd_probe_min": "",
         "candidate_piece": "",
@@ -662,6 +938,23 @@ def _empty_step_fields(params: AlgorithmParams, theta_k: float | str = "", theta
         "theta_next": theta_next,
         "theta_event": "THETA_UNCHANGED",
         "use_adaptive_theta": params.use_adaptive_theta,
+        "use_ssn0516_mu": params.use_ssn0516_mu,
+        "mu_strategy": _mu_strategy(params),
+        "kappa_mu_k": kappa_mu_k,
+        "kappa_mu_next": kappa_mu_next,
+        "kappa_mu_event": "KAPPA_UNCHANGED",
+        "stagnation_detected": False,
+        "stagnation_trigger_reason": "",
+        "stagnation_trigger_count": 0,
+        "stagnation_window_ratio": "",
+        "stagnation_damped_fraction": "",
+        "stagnation_compat_window_max": "",
+        "stagnation_eg_override": False,
+        "precision_switch": False,
+        "current_cg_rtol": params.cg_rtol,
+        "current_projector_tol": params.projector_tol,
+        "active_rho_E": params.rho_E,
+        "strict_eg_active": False,
     }
 
 
@@ -678,7 +971,13 @@ def _initial_row(problem: SpectralProblem, method: str, w: Array, lam: Array, pa
             "compat_ratio": "",
             "compat_threshold": "",
             "compat_effective_ratio": "",
+            "residual_test_passed": "",
             "residual_ratio_trial": "",
+            "full_trial_residual_norm": "",
+            "raw_trial_residual_norm": "",
+            "restored_trial_residual_norm": "",
+            "residual_ratio_after_step": "",
+            "best_residual_so_far": r,
             "eg_inner_iters": 0,
             "eg_backtracks": 0,
             "eg_fallback_status": "",
@@ -695,10 +994,26 @@ def _initial_row(problem: SpectralProblem, method: str, w: Array, lam: Array, pa
             "forcing_floor_active": "",
             "hvp_calls": 0,
             "projection_calls": 1,
+            "projection_calls_total": 1,
+            "candidate_tests": 0,
+            "candidate_tests_total": 0,
             "num_active_blocks": problem.geometry(w, lam)["num_active_blocks"],
+            "pava_num_blocks": "",
+            "pava_min_block_size": "",
+            "pava_max_block_size": "",
+            "num_active_cumulative_constraints": "",
             "min_sorted_u_gap": problem.geometry(w, lam)["min_sorted_u_gap"],
+            "loss_sorted_min_gap": "",
+            "loss_sorted_cutoff_gap": "",
+            "normal_cell_margin_proxy": "",
             "step_norm_w": 0.0,
             "step_norm_lambda": 0.0,
+            "newton_direction_norm": 0.0,
+            "restoration_correction_norm": 0.0,
+            "lambda_feasibility_violation": "",
+            "lambda_min": "",
+            "lambda_max": "",
+            "lambda_sum": "",
             "termination_reason": "",
             "spd_probe_min": "",
             "candidate_piece": "",
@@ -708,8 +1023,26 @@ def _initial_row(problem: SpectralProblem, method: str, w: Array, lam: Array, pa
             "theta_next": initial_theta(params),
             "theta_event": "THETA_UNCHANGED",
             "use_adaptive_theta": params.use_adaptive_theta,
+            "use_ssn0516_mu": params.use_ssn0516_mu,
+            "mu_strategy": _mu_strategy(params),
+            "kappa_mu_k": initial_kappa(params),
+            "kappa_mu_next": initial_kappa(params),
+            "kappa_mu_event": "KAPPA_UNCHANGED",
+            "stagnation_detected": False,
+            "stagnation_trigger_reason": "",
+            "stagnation_trigger_count": 0,
+            "stagnation_window_ratio": "",
+            "stagnation_damped_fraction": "",
+            "stagnation_compat_window_max": "",
+            "stagnation_eg_override": False,
+            "precision_switch": False,
+            "current_cg_rtol": params.cg_rtol,
+            "current_projector_tol": params.projector_tol,
+            "active_rho_E": params.rho_E,
+            "strict_eg_active": False,
         }
     )
+    row.update(_state_diagnostics(problem, w, lam, params))
     return row
 
 
@@ -840,20 +1173,48 @@ def run_method(
     method: str,
     params: AlgorithmParams,
     output_dir: Path | None = None,
+    initial_w: Array | None = None,
+    initial_lam: Array | None = None,
+    restore_initial: bool = True,
+    final_state: dict[str, Array] | None = None,
 ) -> list[dict[str, object]]:
     """Run one method and return a list of trace rows."""
-    w = np.zeros(problem.d, dtype=float)
+    if method == "hybrid":
+        method = "hybrid_full"
+    w = np.zeros(problem.d, dtype=float) if initial_w is None else np.asarray(initial_w, dtype=float).copy()
+    if w.size != problem.d:
+        raise ValueError("initial_w has incompatible dimension")
     # Pseudocode line 1: restore the initial multiplier if necessary.
-    lam = problem.restored_lambda(w, problem.sigma.copy()).value
+    lam_seed = problem.sigma.copy() if initial_lam is None else np.asarray(initial_lam, dtype=float).copy()
+    if lam_seed.size != problem.n:
+        raise ValueError("initial_lam has incompatible dimension")
+    lam = problem.restored_lambda(w, lam_seed).value if restore_initial else lam_seed
     rows = [_initial_row(problem, method, w, lam, params)]
     cumulative = 0.0
     initial_residual = rows[0]["residual_norm"]
+    best_residual = float(initial_residual)
+    projection_calls_total = int(rows[0].get("projection_calls", 0) or 0)
+    candidate_tests_total = 0
+    residual_history = [float(initial_residual)]
+    event_history: list[str] = []
+    compat_history: list[float] = []
+    precision_active = False
+    current_cg_rtol = float(params.cg_rtol)
+    current_cg_atol = float(params.cg_atol)
+    current_forcing_abs_floor = float(params.forcing_abs_floor)
+    current_projector_tol = float(params.projector_tol)
+    current_max_projector_candidates = int(params.max_projector_candidates)
+    stagnation_trigger_count = 0
+    last_stagnation_trigger_k = -10**9
+    strict_eg_remaining = 0
     # Match the paper-facing reports: terminate only at an absolute residual
     # target, not a looser relative tolerance.
     tol = params.tol
     deadline = perf_counter() + params.time_limit if params.time_limit and params.time_limit > 0 else None
     profiles_written = 0
+    trial_log_rows: list[dict[str, object]] = []
     theta_k = initial_theta(params)
+    kappa_mu_k = initial_kappa(params)
 
     if method == "eg_only":
         max_outer = max(params.max_outer, 1)
@@ -865,24 +1226,126 @@ def run_method(
         rk = problem.residual_norm(w, lam)
         if rk <= tol:
             row = _base_row(problem, method, k, "STOP", rk, problem.objective(w), 0.0, cumulative, params)
-            row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k))
+            row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k, kappa_mu_k=kappa_mu_k, kappa_mu_next=kappa_mu_k))
+            row.update(_state_diagnostics(problem, w, lam, replace(params, projector_tol=current_projector_tol)))
+            best_residual = min(best_residual, float(rk))
+            row["best_residual_so_far"] = best_residual
+            row["projection_calls_total"] = projection_calls_total
+            row["candidate_tests_total"] = candidate_tests_total
+            row["current_cg_rtol"] = current_cg_rtol
+            row["current_projector_tol"] = current_projector_tol
+            row["stagnation_trigger_count"] = stagnation_trigger_count
             row["termination_reason"] = "residual_tolerance"
             rows.append(row)
             stopped = True
             break
         if deadline is not None and perf_counter() >= deadline:
             row = _base_row(problem, method, k, "FAIL", rk, problem.objective(w), 0.0, cumulative, params)
-            row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k))
+            row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k, kappa_mu_k=kappa_mu_k, kappa_mu_next=kappa_mu_k))
+            row.update(_state_diagnostics(problem, w, lam, replace(params, projector_tol=current_projector_tol)))
+            best_residual = min(best_residual, float(rk))
+            row["best_residual_so_far"] = best_residual
+            row["projection_calls_total"] = projection_calls_total
+            row["candidate_tests_total"] = candidate_tests_total
+            row["current_cg_rtol"] = current_cg_rtol
+            row["current_projector_tol"] = current_projector_tol
+            row["stagnation_trigger_count"] = stagnation_trigger_count
             row["termination_reason"] = "time_limit"
             rows.append(row)
             stopped = True
             break
 
+        state_at_start = _state_diagnostics(
+            problem,
+            w,
+            lam,
+            replace(params, projector_tol=current_projector_tol),
+        )
+        stagnation = _stagnation_diagnostics(
+            residual_history,
+            event_history,
+            compat_history,
+            rk=float(rk),
+            r1_norm=float(state_at_start["residual_block1_norm"]),
+            r2_norm=float(state_at_start["residual_block2_norm"]),
+            params=params,
+        )
+        trigger_eligible = k - last_stagnation_trigger_k >= max(1, int(params.stagnation_cooldown))
+        force_eg_override = False
+        force_eg_event = "STAGNATION_EG_OVERRIDE"
+        precision_switch_this_iter = False
+        stagnation_trigger_reason = ""
+        override_rho: float | None = None
+
+        if method in STAGNATION_METHODS and trigger_eligible:
+            if method == "hybrid_line_stagnation_eg" and bool(stagnation["damped_detected"]):
+                stagnation_trigger_count += 1
+                last_stagnation_trigger_k = k
+                force_eg_override = True
+                override_rho = params.stagnation_eg_rho
+                stagnation_trigger_reason = str(stagnation["reason"]) or "damped_window"
+            elif method == "hybrid_line_precision" and bool(stagnation["precision_hint"]) and not precision_active:
+                stagnation_trigger_count += 1
+                last_stagnation_trigger_k = k
+                precision_active = True
+                precision_switch_this_iter = True
+                stagnation_trigger_reason = str(stagnation["reason"]) or "precision_plateau"
+            elif method in {"hybrid_line_auto", "hybrid_line_auto_v2"} and bool(stagnation["damped_detected"]):
+                stagnation_trigger_count += 1
+                last_stagnation_trigger_k = k
+                stagnation_trigger_reason = str(stagnation["reason"]) or "damped_window"
+                force_eg_override = True
+                if stagnation_trigger_count == 1:
+                    override_rho = params.stagnation_eg_rho
+                elif stagnation_trigger_count == 2:
+                    precision_active = True
+                    precision_switch_this_iter = True
+                    force_eg_event = "PRECISION_SWITCH"
+                    override_rho = params.stagnation_eg_rho
+                else:
+                    strict_eg_remaining = max(strict_eg_remaining, int(params.stagnation_strict_eg_calls))
+                    override_rho = params.stagnation_strict_eg_rho
+            elif method == "hybrid_line_auto_v2" and bool(stagnation["precision_hint"]) and not precision_active:
+                stagnation_trigger_count += 1
+                last_stagnation_trigger_k = k
+                precision_active = True
+                precision_switch_this_iter = True
+                stagnation_trigger_reason = str(stagnation["reason"]) or "precision_plateau"
+
+        if precision_active:
+            current_cg_rtol = min(current_cg_rtol, float(params.precision_cg_rtol))
+            current_cg_atol = min(current_cg_atol, float(params.precision_cg_atol))
+            current_forcing_abs_floor = min(current_forcing_abs_floor, float(params.precision_forcing_abs_floor))
+            current_projector_tol = min(current_projector_tol, float(params.precision_projector_tol))
+            current_max_projector_candidates = max(
+                current_max_projector_candidates,
+                int(params.precision_max_projector_candidates),
+            )
+        strict_eg_active = strict_eg_remaining > 0
+        active_rho_E = (
+            float(override_rho)
+            if override_rho is not None
+            else (float(params.stagnation_strict_eg_rho) if strict_eg_active else float(params.rho_E))
+        )
+        active_params = replace(
+            params,
+            rho_E=active_rho_E,
+            cg_rtol=current_cg_rtol,
+            cg_atol=current_cg_atol,
+            forcing_abs_floor=current_forcing_abs_floor,
+            projector_tol=current_projector_tol,
+            max_projector_candidates=current_max_projector_candidates,
+        )
+
         start = perf_counter()
         previous_w = w.copy()
         previous_lam = lam.copy()
         theta_current = theta_k
+        kappa_mu_current = kappa_mu_k
+        kappa_mu_next: float | str = kappa_mu_current
+        kappa_mu_event = "KAPPA_UNCHANGED"
         projection_calls = 0
+        candidate_tests = 0
         event = "FAIL"
         line_j: int | str = ""
         alpha: float | str = ""
@@ -893,6 +1356,8 @@ def run_method(
         compat_threshold_value: float | str = ""
         compat_effective_ratio: float | str = ""
         residual_ratio: float | str = ""
+        residual_test_passed: bool | str = ""
+        full_trial_residual_norm: float | str = ""
         eg_stats: dict[str, int | float | str | bool] = {
             "eg_inner_iters": 0,
             "eg_backtracks": 0,
@@ -919,10 +1384,12 @@ def run_method(
         theta_next: float | str = theta_current
         theta_event = "THETA_UNCHANGED"
 
-        if method == "eg_only":
-            w, lam, eg_stats = eg_fallback(problem, w, lam, rk, params, deadline)
-            event = "EG_FALLBACK"
+        if method == "eg_only" or force_eg_override:
+            w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
+            event = "EG_FALLBACK" if method == "eg_only" else force_eg_event
             projection_calls += int(eg_stats["projection_calls"])
+            if strict_eg_active:
+                strict_eg_remaining = max(0, strict_eg_remaining - 1)
         else:
             accepted_candidate = False
             theta_updated = False
@@ -932,11 +1399,22 @@ def run_method(
                 problem,
                 w,
                 lam,
-                tol=params.projector_tol,
-                max_free_cuts_full_enum=params.max_free_cuts_full_enum,
-                max_projector_candidates=params.max_projector_candidates,
+                tol=active_params.projector_tol,
+                max_free_cuts_full_enum=active_params.max_free_cuts_full_enum,
+                max_projector_candidates=active_params.max_projector_candidates,
             ):
-                direction = compute_direction(problem, w, lam, rk, params, projector, candidate_name, theta_k=theta_current)
+                candidate_tests += 1
+                direction = compute_direction(
+                    problem,
+                    w,
+                    lam,
+                    rk,
+                    active_params,
+                    projector,
+                    candidate_name,
+                    theta_k=theta_current,
+                    kappa_k=kappa_mu_current,
+                )
                 projection_calls += 1
                 candidate_piece = candidate_name
                 mu_k = direction.mu
@@ -956,7 +1434,9 @@ def run_method(
                     continue
                 if not theta_updated:
                     rho_k = direction_quality_rho(problem, w, lam, direction)
-                    theta_next, theta_event = update_theta(theta_current, float(rho_k), params)
+                    theta_next, theta_event = update_theta(theta_current, float(rho_k), active_params)
+                    if active_params.use_ssn0516_mu:
+                        kappa_mu_next, kappa_mu_event = update_ssn0516_kappa(kappa_mu_current, float(rho_k), active_params)
                     theta_updated = True
 
                 full_trial = _trial(
@@ -966,19 +1446,72 @@ def run_method(
                     direction,
                     rk,
                     1.0,
-                    params,
+                    active_params,
                     restore=(method != "hybrid_no_restoration"),
                 )
                 projection_calls += int(full_trial["projection_calls"])
-                compat_pass = True
-                if method not in {"hybrid_line_residual_only", "hybrid_no_restoration"}:
-                    compat_pass = float(full_trial["compat_effective_ratio"]) <= 1.0
-                if method == "hybrid_line_armijo":
-                    residual_pass = float(full_trial["residual_norm"]) <= (1.0 - params.eta_ls) * rk
+                if method == "ssn_always_full":
+                    actual_compat_pass = float(full_trial["compat_effective_ratio"]) <= 1.0
+                    compat_pass = True
+                    residual_pass = True
+                    full_accepted = True
+                    reject_reason = "always_accept"
                 else:
-                    residual_pass = float(full_trial["residual_norm"]) <= params.rho_N * rk
-                full_accepted = bool(compat_pass and residual_pass)
-                reject_reason = _reason(compat_pass, residual_pass)
+                    actual_compat_pass = float(full_trial["compat_effective_ratio"]) <= 1.0
+                    compat_pass = True
+                    if method not in {"hybrid_line_residual_only", "hybrid_no_restoration"}:
+                        compat_pass = actual_compat_pass
+                    residual_pass = _line_residual_pass(
+                        method,
+                        float(full_trial["residual_norm"]),
+                        float(rk),
+                        1.0,
+                        active_params,
+                    )
+                    full_accepted = bool(compat_pass and residual_pass)
+                    reject_reason = _reason(compat_pass, residual_pass)
+                if active_params.write_trial_log:
+                    trial_log_rows.append(
+                        {
+                            "problem_id": problem.problem_id,
+                            "seed": problem.seed,
+                            "method": method,
+                            "k": k,
+                            "candidate_piece": candidate_name,
+                            "r_k": float(rk),
+                            "compat_norm": float(full_trial["compat_norm"]),
+                            "compat_ratio": float(full_trial["compat_ratio"]),
+                            "compat_threshold": float(full_trial["compat_threshold"]),
+                            "compat_effective_ratio": float(full_trial["compat_effective_ratio"]),
+                            "raw_trial_residual_norm": float(full_trial["raw_trial_residual_norm"]),
+                            "restored_trial_residual_norm": float(full_trial["restored_trial_residual_norm"]),
+                            "raw_trial_quadratic_ratio": float(full_trial["raw_trial_residual_norm"]) / max(float(rk) * float(rk), 1e-300),
+                            "restored_trial_quadratic_ratio": float(full_trial["restored_trial_residual_norm"]) / max(float(rk) * float(rk), 1e-300),
+                            "residual_ratio_trial": float(full_trial["residual_ratio"]),
+                            "compat_pass": bool(actual_compat_pass),
+                            "algorithm_compat_pass": bool(compat_pass),
+                            "residual_pass": bool(residual_pass),
+                            "accepted": bool(full_accepted),
+                            "reject_reason": reject_reason,
+                            "cg_iters": cg_iters,
+                            "cg_residual": cg_residual,
+                            "linear_residual_abs": linear_residual_abs,
+                            "linear_forcing_bound": linear_forcing_bound,
+                            "linear_forcing_ratio": linear_forcing_ratio,
+                            "linear_forcing_effective_bound": linear_forcing_effective_bound,
+                            "linear_forcing_effective_ratio": linear_forcing_effective_ratio,
+                            "forcing_floor_active": forcing_floor_active,
+                            "hvp_calls": hvp_calls,
+                            "projection_calls": int(full_trial["projection_calls"]),
+                            "num_active_blocks": int(full_trial["num_active_blocks"]),
+                            "pava_min_block_size": int(full_trial["pava_min_block_size"]),
+                            "pava_max_block_size": int(full_trial["pava_max_block_size"]),
+                            "num_active_cumulative_constraints": int(full_trial["num_active_cumulative_constraints"]),
+                            "min_sorted_u_gap": float(full_trial["min_sorted_u_gap"]),
+                        }
+                    )
+                full_trial_residual_norm = float(full_trial["residual_norm"])
+                residual_test_passed = bool(residual_pass)
 
                 if method == "hybrid_no_restoration":
                     lam_feas = feasibility_violations(np.asarray(full_trial["lam"]), problem.sigma)["max"]
@@ -986,7 +1519,7 @@ def run_method(
                         full_accepted = False
                         reject_reason = "spd_or_feasibility"
 
-                if full_accepted and method == "hybrid_full":
+                if full_accepted and method in {"hybrid_full", "ssn_always_full"}:
                     event = "SSN_FULL"
                     line_j = 0
                     alpha = 1.0
@@ -995,7 +1528,7 @@ def run_method(
                     lam = np.asarray(full_trial["lam"])
                     accepted_candidate = True
                     break
-                elif full_accepted and method in {"hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only", "hybrid_no_restoration"}:
+                elif full_accepted and method in LINE_SEARCH_METHODS | {"hybrid_no_restoration"}:
                     event = "LS_FIRST" if method != "hybrid_no_restoration" else "SSN_FULL"
                     line_j = 0
                     alpha = 1.0
@@ -1004,7 +1537,7 @@ def run_method(
                     lam = np.asarray(full_trial["lam"])
                     accepted_candidate = True
                     break
-                elif method in {"hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only"}:
+                elif method in LINE_SEARCH_METHODS:
                     accepted = False
                     profile_rows: list[dict[str, object]] = []
                     seen_profile_alphas: set[float] = set()
@@ -1014,10 +1547,13 @@ def run_method(
                         trial_compat_pass = True
                         if method != "hybrid_line_residual_only":
                             trial_compat_pass = float(trial["compat_effective_ratio"]) <= 1.0
-                        if method == "hybrid_line_armijo":
-                            trial_residual_pass = float(trial["residual_norm"]) <= (1.0 - params.eta_ls * a) * rk
-                        else:
-                            trial_residual_pass = float(trial["residual_norm"]) <= params.rho_N * rk
+                        trial_residual_pass = _line_residual_pass(
+                            method,
+                            float(trial["residual_norm"]),
+                            float(rk),
+                            float(a),
+                            active_params,
+                        )
                         profile_rows.append(
                             {
                                 "problem_id": problem.problem_id,
@@ -1039,9 +1575,9 @@ def run_method(
                         )
                         seen_profile_alphas.add(round(float(a), 15))
 
-                    for j in range(0, params.m_ls + 1):
-                        a = params.gamma**j
-                        trial = _trial(problem, w, lam, direction, rk, a, params, restore=True)
+                    for j in range(0, active_params.m_ls + 1):
+                        a = active_params.gamma**j
+                        trial = _trial(problem, w, lam, direction, rk, a, active_params, restore=True)
                         projection_calls += int(trial["projection_calls"])
                         append_profile_row(a, j, trial, actual_trial=True)
                         trial_compat_pass = bool(profile_rows[-1]["compat_pass"])
@@ -1057,22 +1593,23 @@ def run_method(
                             w = np.asarray(trial["w"])
                             lam = np.asarray(trial["lam"])
                             accepted_candidate = True
+                            residual_test_passed = True
                             break
-                    diagnostic_alphas = [1.0, 0.8] + [0.5**j for j in range(1, params.m_ls + 1)]
-                    for j in range(0, params.m_ls + 1):
-                        diagnostic_alphas.append(params.gamma**j)
+                    diagnostic_alphas = [1.0, 0.8] + [0.5**j for j in range(1, active_params.m_ls + 1)]
+                    for j in range(0, active_params.m_ls + 1):
+                        diagnostic_alphas.append(active_params.gamma**j)
                     for a in sorted({round(float(value), 15) for value in diagnostic_alphas if value > 0}, reverse=True):
                         if a in seen_profile_alphas:
                             continue
-                        trial = _trial(problem, w if accepted else previous_w, lam if accepted else previous_lam, direction, rk, a, params, restore=True)
+                        trial = _trial(problem, w if accepted else previous_w, lam if accepted else previous_lam, direction, rk, a, active_params, restore=True)
                         if accepted:
                             # The algorithm state has moved after acceptance; recompute diagnostics from z_k.
-                            trial = _trial(problem, previous_w, previous_lam, direction, rk, a, params, restore=True)
+                            trial = _trial(problem, previous_w, previous_lam, direction, rk, a, active_params, restore=True)
                         append_profile_row(a, "diagnostic", trial, actual_trial=False)
                         if accepted_alpha is not None and abs(a - accepted_alpha) <= 1e-14:
                             profile_rows[-1]["accepted"] = True
                     profile_rows.sort(key=lambda row: float(row["alpha"]), reverse=True)
-                    if profile_rows and output_dir is not None and profiles_written < params.profile_limit_per_run:
+                    if profile_rows and output_dir is not None and profiles_written < active_params.profile_limit_per_run:
                         if any(bool(row["accepted"]) and int(row["line_search_j"]) > 0 for row in profile_rows) or profiles_written == 0:
                             profile_dir = output_dir / "results" / "raw" / "line_profiles"
                             name = f"{problem.problem_id}_{method}_{candidate_name}_k{k}.csv".replace("/", "_")
@@ -1081,16 +1618,31 @@ def run_method(
                     if accepted:
                         break
 
-            if not accepted_candidate:
+            if not accepted_candidate and method == "ssn_always_full":
                 if not theta_updated and invalid_direction_seen:
                     rho_k = math.nan
-                    theta_next, theta_event = update_theta(theta_current, math.nan, params)
+                    theta_next, theta_event = update_theta(theta_current, math.nan, active_params)
+                    if active_params.use_ssn0516_mu:
+                        kappa_mu_next, kappa_mu_event = update_ssn0516_kappa(kappa_mu_current, math.nan, active_params)
                     theta_updated = True
-                w, lam, eg_stats = eg_fallback(problem, w, lam, rk, params, deadline)
+                event = "FAIL"
+                reject_reason = reject_reason or "no_valid_direction"
+            elif not accepted_candidate:
+                if not theta_updated and invalid_direction_seen:
+                    rho_k = math.nan
+                    theta_next, theta_event = update_theta(theta_current, math.nan, active_params)
+                    if active_params.use_ssn0516_mu:
+                        kappa_mu_next, kappa_mu_event = update_ssn0516_kappa(kappa_mu_current, math.nan, active_params)
+                    theta_updated = True
+                w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
                 projection_calls += int(eg_stats["projection_calls"])
                 event = "EG_FALLBACK"
+                if strict_eg_active:
+                    strict_eg_remaining = max(0, strict_eg_remaining - 1)
             if theta_updated:
                 theta_k = float(theta_next)
+                if active_params.use_ssn0516_mu:
+                    kappa_mu_k = float(kappa_mu_next)
 
         step_time = perf_counter() - start
         cumulative += step_time
@@ -1103,12 +1655,28 @@ def run_method(
             compat_threshold_value = float(trial_for_row["compat_threshold"])
             compat_effective_ratio = float(trial_for_row["compat_effective_ratio"])
             residual_ratio = float(trial_for_row["residual_ratio"])
+            raw_trial_residual_norm = float(trial_for_row["raw_trial_residual_norm"])
+            restored_trial_residual_norm = float(trial_for_row["restored_trial_residual_norm"])
+            restoration_correction_norm = float(trial_for_row["restoration_correction_norm"])
             num_active_blocks = int(trial_for_row["num_active_blocks"])
+            pava_min_block_size = int(trial_for_row["pava_min_block_size"])
+            pava_max_block_size = int(trial_for_row["pava_max_block_size"])
+            num_active_cumulative_constraints = int(trial_for_row["num_active_cumulative_constraints"])
             sorted_gap = float(trial_for_row["min_sorted_u_gap"])
         else:
             geom = problem.geometry(w, lam)
             num_active_blocks = int(geom["num_active_blocks"])
             sorted_gap = float(geom["min_sorted_u_gap"])
+            raw_trial_residual_norm = ""
+            restored_trial_residual_norm = ""
+            restoration_correction_norm = ""
+            pava_min_block_size = ""
+            pava_max_block_size = ""
+            num_active_cumulative_constraints = ""
+        projection_calls_total += int(projection_calls)
+        candidate_tests_total += int(candidate_tests)
+        best_residual = min(best_residual, float(r_next))
+        state_diag = _state_diagnostics(problem, w, lam, active_params)
         row.update(
             {
                 "line_search_j": line_j,
@@ -1119,7 +1687,13 @@ def run_method(
                 "compat_ratio": compat_ratio,
                 "compat_threshold": compat_threshold_value,
                 "compat_effective_ratio": compat_effective_ratio,
+                "residual_test_passed": residual_test_passed,
                 "residual_ratio_trial": residual_ratio,
+                "full_trial_residual_norm": full_trial_residual_norm,
+                "raw_trial_residual_norm": raw_trial_residual_norm,
+                "restored_trial_residual_norm": restored_trial_residual_norm,
+                "residual_ratio_after_step": float(r_next) / max(float(rk), 1e-300),
+                "best_residual_so_far": best_residual,
                 "eg_inner_iters": int(eg_stats["eg_inner_iters"]),
                 "eg_backtracks": int(eg_stats["eg_backtracks"]),
                 "eg_fallback_status": eg_stats.get("eg_fallback_status", ""),
@@ -1136,10 +1710,28 @@ def run_method(
                 "forcing_floor_active": forcing_floor_active,
                 "hvp_calls": hvp_calls,
                 "projection_calls": projection_calls,
+                "projection_calls_total": projection_calls_total,
+                "candidate_tests": candidate_tests,
+                "candidate_tests_total": candidate_tests_total,
                 "num_active_blocks": num_active_blocks,
+                "pava_num_blocks": state_diag["pava_num_blocks"],
+                "pava_min_block_size": pava_min_block_size if pava_min_block_size != "" else state_diag["pava_min_block_size"],
+                "pava_max_block_size": pava_max_block_size if pava_max_block_size != "" else state_diag["pava_max_block_size"],
+                "num_active_cumulative_constraints": num_active_cumulative_constraints if num_active_cumulative_constraints != "" else state_diag["num_active_cumulative_constraints"],
                 "min_sorted_u_gap": sorted_gap,
+                "loss_sorted_min_gap": state_diag["loss_sorted_min_gap"],
+                "loss_sorted_cutoff_gap": state_diag["loss_sorted_cutoff_gap"],
+                "normal_cell_margin_proxy": state_diag["normal_cell_margin_proxy"],
                 "step_norm_w": float(np.linalg.norm(w - previous_w)),
                 "step_norm_lambda": float(np.linalg.norm(lam - previous_lam)),
+                "newton_direction_norm": float(math.hypot(float(np.linalg.norm(w - previous_w)), float(np.linalg.norm(lam - previous_lam)))),
+                "restoration_correction_norm": restoration_correction_norm,
+                "lambda_feasibility_violation": state_diag["lambda_feasibility_violation"],
+                "lambda_min": state_diag["lambda_min"],
+                "lambda_max": state_diag["lambda_max"],
+                "lambda_sum": state_diag["lambda_sum"],
+                "residual_block1_norm": state_diag["residual_block1_norm"],
+                "residual_block2_norm": state_diag["residual_block2_norm"],
                 "termination_reason": "",
                 "spd_probe_min": spd_probe_min,
                 "candidate_piece": candidate_piece,
@@ -1148,19 +1740,53 @@ def run_method(
                 "rho_k": rho_k,
                 "theta_next": theta_next,
                 "theta_event": theta_event,
-                "use_adaptive_theta": params.use_adaptive_theta,
+                "use_adaptive_theta": active_params.use_adaptive_theta,
+                "use_ssn0516_mu": active_params.use_ssn0516_mu,
+                "mu_strategy": _mu_strategy(active_params),
+                "kappa_mu_k": kappa_mu_current,
+                "kappa_mu_next": kappa_mu_next,
+                "kappa_mu_event": kappa_mu_event,
+                "stagnation_detected": bool(stagnation["detected"]),
+                "stagnation_trigger_reason": stagnation_trigger_reason,
+                "stagnation_trigger_count": stagnation_trigger_count,
+                "stagnation_window_ratio": stagnation["window_ratio"],
+                "stagnation_damped_fraction": stagnation["damped_fraction"],
+                "stagnation_compat_window_max": stagnation["compat_window_max"],
+                "stagnation_eg_override": force_eg_override,
+                "precision_switch": precision_switch_this_iter,
+                "current_cg_rtol": current_cg_rtol,
+                "current_projector_tol": current_projector_tol,
+                "active_rho_E": active_rho_E,
+                "strict_eg_active": strict_eg_active,
             }
         )
         rows.append(row)
+        if event != "FAIL" and math.isfinite(float(r_next)):
+            event_history.append(event)
+            residual_history.append(float(r_next))
+            compat_history.append(float(compat_ratio) if compat_ratio != "" else math.nan)
         if event == "FAIL" or not math.isfinite(r_next):
             stopped = True
             break
     if not stopped:
         rk = problem.residual_norm(w, lam)
         row = _base_row(problem, method, max_outer, "FAIL", rk, problem.objective(w), 0.0, cumulative, params)
-        row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k))
+        row.update(_empty_step_fields(params, theta_k=theta_k, theta_next=theta_k, kappa_mu_k=kappa_mu_k, kappa_mu_next=kappa_mu_k))
+        row.update(_state_diagnostics(problem, w, lam, replace(params, projector_tol=current_projector_tol)))
+        best_residual = min(best_residual, float(rk))
+        row["best_residual_so_far"] = best_residual
+        row["projection_calls_total"] = projection_calls_total
+        row["candidate_tests_total"] = candidate_tests_total
+        row["current_cg_rtol"] = current_cg_rtol
+        row["current_projector_tol"] = current_projector_tol
+        row["stagnation_trigger_count"] = stagnation_trigger_count
         row["termination_reason"] = "max_outer"
         rows.append(row)
+    if final_state is not None:
+        final_state["w"] = np.asarray(w, dtype=float).copy()
+        final_state["lam"] = np.asarray(lam, dtype=float).copy()
+    if output_dir is not None and params.write_trial_log and trial_log_rows:
+        _write_csv_union(output_dir / "results" / "raw" / "ssn_trial_log.csv", trial_log_rows)
     return rows
 
 
