@@ -34,7 +34,7 @@ implementation details:
 - `rho_N = 0.9`
 - `eta_N = 1.0`
 - `forcing_abs_floor = 1e-12`
-- `compat_abs_tol = 1e-12`
+- `compat_abs_tol = 1e-14`
 - `projector_tol = 1e-10`
 - `c_pi = 1`, `gamma = 0.5`, `m_ls = 10`
 
@@ -70,7 +70,7 @@ rho_E = 0.5        # robust default
 rho_E = 0.8        # optional loose-EG diagnostic, not yet the main default
 eta_N = 1
 forcing_abs_floor = 1e-12
-compat_abs_tol = 1e-12
+compat_abs_tol = 1e-14
 projector_tol = 1e-10
 tol = 1e-12
 ```
@@ -479,7 +479,7 @@ We are continuing the SSN spectral-risk experiment project.  First read
 full_exp_line/CODEX_HANDOFF.md and full_exp_line/full_prompt.txt.  Treat
 full_prompt.txt as the algorithm specification, with the current project
 defaults: absolute ||R|| <= 1e-12, adaptive theta, rho_E=0.5, rho_N=0.9,
-eta_N=1, forcing_abs_floor=1e-12, compat_abs_tol=1e-12,
+eta_N=1, forcing_abs_floor=1e-12, compat_abs_tol=1e-14,
 projector_tol=1e-10.  Preserve both the
 theoretical eta_N*r_k^2 forcing diagnostics and the effective forcing-floor
 diagnostics.  Use existing plotting/table scripts, run the lightweight tests,

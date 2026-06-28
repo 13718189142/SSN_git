@@ -60,7 +60,7 @@ The default run covers S0/S1 synthetic squared and logistic problems, controlled
 The recommended primary method for paper-facing experiments is
 `hybrid_line_fixed` with adaptive theta:
 `use_adaptive_theta = true`, `rho_N = 0.9`, `rho_E = 0.5`,
-`eta_N = 1`, `forcing_abs_floor = 1e-12`, `compat_abs_tol = 1e-12`,
+`eta_N = 1`, `forcing_abs_floor = 1e-12`, `compat_abs_tol = 1e-14`,
 `projector_tol = 1e-10`, and `tol = 1e-12`.  `rho_E = 0.8` is a reasonable
 loose-EG diagnostic setting to compare, but `rho_E = 0.9` or `0.95` should not
 be made the default without broader evidence.

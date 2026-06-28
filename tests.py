@@ -249,7 +249,17 @@ def residual_schur_tests(rng: np.random.Generator) -> list[dict[str, object]]:
 
 def theta_tests() -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    params = AlgorithmParams(theta0=1.0, theta_min=1e-3, theta_max=1e3, alpha1=1e-4, alpha2=1e-2, beta0=0.5, beta1=2.0, beta2=10.0)
+    params = AlgorithmParams(
+        theta0=1.0,
+        theta_min=1e-3,
+        theta_max=1e3,
+        alpha1=1e-4,
+        alpha2=1e-2,
+        beta0=0.5,
+        beta1=2.0,
+        beta2=10.0,
+        use_ssn0516_mu=False,
+    )
     theta, event = update_theta(1.0, params.alpha2, params)
     rows.append(_record("theta_update_decrease", abs(theta - 0.5) < 1e-15 and event == "THETA_DECREASE", theta))
     theta, event = update_theta(1.0, params.alpha1, params)
@@ -261,9 +271,9 @@ def theta_tests() -> list[dict[str, object]]:
     rows.append(_record("theta_bounds", params.theta_min <= theta_low <= params.theta_max and params.theta_min <= theta_high <= params.theta_max, f"{theta_low},{theta_high}"))
     rows.append(_record("theta_fixed_mu_fallback", update_theta(2.0, 1.0, AlgorithmParams(use_adaptive_theta=False))[1] == "THETA_UNCHANGED", ""))
     rows.append(_record("mu_scaling_adaptive", abs(regularization_mu(3.0, 2.0, params) - 6.0) < 1e-15, regularization_mu(3.0, 2.0, params)))
-    fixed_params = AlgorithmParams(use_adaptive_theta=False, mu_scale=10.0, mu_min=1e-16)
+    fixed_params = AlgorithmParams(use_adaptive_theta=False, mu_scale=10.0, mu_min=1e-16, use_ssn0516_mu=False)
     rows.append(_record("mu_scaling_fixed", abs(regularization_mu(3.0, 2.0, fixed_params) - 30.0) < 1e-15, regularization_mu(3.0, 2.0, fixed_params)))
-    tiny_mu = regularization_mu(1e-20, 1.0, AlgorithmParams(mu_min=1e-16))
+    tiny_mu = regularization_mu(1e-20, 1.0, AlgorithmParams(mu_min=1e-16, use_ssn0516_mu=False))
     rows.append(_record("mu_floor", tiny_mu == 1e-16, tiny_mu))
     return rows
 

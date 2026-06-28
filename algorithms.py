@@ -129,7 +129,7 @@ class AlgorithmParams:
     # eta_N*r_k^2 ratio is still logged separately for paper diagnostics.
     forcing_abs_floor: float = 1e-12
     time_limit: float = 120.0
-    compat_abs_tol: float = 1e-12
+    compat_abs_tol: float = 1e-14
     projector_tol: float = 1e-10
     # Exact enumeration is exponential in the number of weakly active cuts.
     # If the number of free cuts is at most max_free_cuts_full_enum, all
