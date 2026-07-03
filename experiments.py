@@ -24,6 +24,9 @@ METHOD_LABELS = {
     "hybrid_line_residual_only": "Residual-only LS",
     "hybrid_line_compat_only": "Compatibility-only LS",
     "hybrid_no_restoration": "No-restoration",
+    "hybrid_ppa_one_shot": "Hybrid-SSN-PPA-OneShot",
+    "hybrid_ppa_inner": "Hybrid-SSN-PPA-Inner",
+    "hybrid_ppa_block_inner": "Hybrid-SSN-PPA-BlockInner",
 }
 
 MAIN_METHODS = [

@@ -13,6 +13,7 @@ from time import perf_counter
 from typing import Callable
 
 import numpy as np
+from scipy.optimize import minimize
 from scipy.sparse.linalg import LinearOperator, cg
 
 from .projection import (
@@ -37,6 +38,7 @@ ACCEPTED_EVENTS = {
     "LS_FIRST",
     "LS_BACKTRACK",
     "EG_FALLBACK",
+    "PPA_FALLBACK",
     "STAGNATION_EG_OVERRIDE",
     "PRECISION_SWITCH",
     "FAIL",
@@ -62,6 +64,12 @@ STAGNATION_METHODS = {
     "hybrid_line_auto",
     "hybrid_line_auto_v2",
 }
+BLOCK_PPA_METHODS = {"hybrid_ppa_block_inner"}
+PPA_METHODS = {
+    "hybrid_ppa_one_shot",
+    "hybrid_ppa_inner",
+} | BLOCK_PPA_METHODS
+FULL_STEP_METHODS = {"hybrid_full", "ssn_always_full"} | PPA_METHODS
 
 
 @dataclass
@@ -140,6 +148,48 @@ class AlgorithmParams:
     objective_ref: float | None = None
     profile_limit_per_run: int = 4
     write_trial_log: bool = False
+    ppa_kappa1: float = 1.0
+    ppa_beta: float = 0.5
+    ppa_c: float = 1.0
+    # Optional mixed PPA forcing: ||G|| <= min(c*mu_w^-2, rel*r_k, quad*r_k^2).
+    # Leave rel/quad as None to recover the original c*mu_w^-2 certificate.
+    ppa_target_rel: float | None = None
+    ppa_target_quad: float | None = None
+    # Optional summable PPA forcing term:
+    # ||G|| <= eps0 / (j + 1)^(1 + delta), where j is the PPA index used by
+    # the caller. Leave eps0 as None to disable this extra cap.
+    ppa_target_summable_eps0: float | None = None
+    ppa_target_summable_delta: float = 0.1
+    # Optional block metric.  When set, mu_lambda is kept independent of mu_w.
+    ppa_mu_lambda: float | None = None
+    ppa_mu_use_fallback_count: bool = False
+    ppa_reject_failed_certificate: bool = True
+    # Optional weak residual envelope for accepting a PPA fallback state:
+    # r_{k+1} <= (1 + xi_k) max_{i in window} r_i + eps_k.
+    # A nonpositive window disables this check.
+    ppa_envelope_window: int = 0
+    ppa_envelope_xi0: float = 0.0
+    ppa_envelope_delta: float = 0.1
+    ppa_envelope_eps0: float = 0.0
+    ppa_max_inner_iters: int = 20
+    ppa_use_one_shot_init: bool = True
+    ppa_escalate_to_inner: bool = False
+    ppa_cg_rtol: float = 1e-9
+    ppa_cg_atol: float = 1e-12
+    ppa_cg_maxiter: int | None = None
+    ppa_armijo_c: float = 1e-4
+    ppa_line_search_shrink: float = 0.5
+    ppa_min_line_search_step: float = 1e-8
+    # Optional PPA retry loop.  When max_attempts > 1, failed PPA
+    # certificates/envelopes are retried with larger inner budgets and mu.
+    ppa_retry_max_attempts: int = 1
+    ppa_retry_gamma_mu: float = 2.0
+    ppa_retry_inner_growth: float = 2.0
+    ppa_retry_exhausted_to_eg: bool = False
+    ppa_retry_fixed_target: bool = False
+    ppa_inner_abs_floor: float = 0.0
+    ppa_retry_robust_phase: bool = False
+    ppa_robust_maxiter: int = 100
 
 
 @dataclass
@@ -161,6 +211,30 @@ class DirectionResult:
     ok: bool = True
     message: str = ""
     candidate_piece: str = "current"
+
+
+@dataclass
+class PPAResult:
+    w: Array
+    lam: Array
+    mu: float
+    mu_lambda: float
+    alpha: float
+    residual_norm: float
+    ppa_residual: float
+    target: float
+    accepted: bool
+    inner_iters: int
+    cg_iters_total: int
+    line_search_backtracks: int
+    projection_calls: int
+    status: str
+    mode: str
+    target_summable: float = math.inf
+    envelope_bound: float = math.inf
+    envelope_passed: bool = True
+    envelope_xi: float = 0.0
+    envelope_eps: float = 0.0
 
 
 def clip_theta(theta: float, params: AlgorithmParams) -> float:
@@ -618,6 +692,42 @@ def compute_direction(
     )
 
 
+def linearization_residual_diagnostics(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    direction: DirectionResult,
+) -> dict[str, float]:
+    """Return exact fixed-projector linearization residual diagnostics.
+
+    The implementation stores directions in the sign convention
+    ``z_next = z - direction``.  Thus ``J * direction - R`` has the same norm as
+    ``R + J * d_math`` when ``d_math`` denotes the actual update displacement.
+    """
+    r1, r2, _ = problem.residual_parts(w, lam)
+    B = problem.loss.grad_matrix(w)
+
+    def p(v: Array) -> Array:
+        return apply_hs_jacobian_fast(v, direction.projection)
+
+    j1d = problem.loss.hessian_weighted_matvec(w, lam, direction.dw) + B.T @ direction.dlam
+    j2d = direction.dlam - p(direction.dlam + B @ direction.dw)
+    reg_residual = np.concatenate(
+        [
+            j1d + direction.mu * direction.dw - r1,
+            j2d + direction.mu * direction.dlam - r2,
+        ]
+    )
+    unreg_residual = np.concatenate([j1d - r1, j2d - r2])
+    direction_norm = float(math.hypot(float(np.linalg.norm(direction.dw)), float(np.linalg.norm(direction.dlam))))
+    return {
+        "direction_norm": direction_norm,
+        "regularized_linear_residual_abs_exact": float(np.linalg.norm(reg_residual)),
+        "unregularized_linear_residual_abs": float(np.linalg.norm(unreg_residual)),
+        "mu_direction_norm": float(abs(direction.mu) * direction_norm),
+    }
+
+
 def _trial(
     problem: SpectralProblem,
     w: Array,
@@ -899,6 +1009,25 @@ def _empty_step_fields(
         "eg_target_residual": "",
         "eg_final_ratio": "",
         "eg_target_met": "",
+        "ppa_mu": "",
+        "ppa_alpha": "",
+        "ppa_residual": "",
+        "ppa_target": "",
+        "ppa_target_summable": "",
+        "ppa_envelope_bound": "",
+        "ppa_envelope_passed": "",
+        "ppa_envelope_xi": "",
+        "ppa_envelope_eps": "",
+        "ppa_residual_scaled": "",
+        "ppa_inner_iters": 0,
+        "ppa_cg_iters_total": 0,
+        "ppa_line_search_backtracks": 0,
+        "ppa_status": "",
+        "ppa_mode": "",
+        "accepted_ppa_tolerance": "",
+        "ppa_retry_attempts": 0,
+        "ppa_retry_status": "",
+        "ppa_retry_final_reject_reason": "",
         "cg_iters": 0,
         "cg_residual": "",
         "linear_residual_abs": "",
@@ -984,6 +1113,25 @@ def _initial_row(problem: SpectralProblem, method: str, w: Array, lam: Array, pa
             "eg_target_residual": "",
             "eg_final_ratio": "",
             "eg_target_met": "",
+            "ppa_mu": "",
+            "ppa_alpha": "",
+            "ppa_residual": "",
+            "ppa_target": "",
+            "ppa_target_summable": "",
+            "ppa_envelope_bound": "",
+            "ppa_envelope_passed": "",
+            "ppa_envelope_xi": "",
+            "ppa_envelope_eps": "",
+            "ppa_residual_scaled": "",
+            "ppa_inner_iters": 0,
+            "ppa_cg_iters_total": 0,
+            "ppa_line_search_backtracks": 0,
+            "ppa_status": "",
+            "ppa_mode": "",
+            "accepted_ppa_tolerance": "",
+            "ppa_retry_attempts": 0,
+            "ppa_retry_status": "",
+            "ppa_retry_final_reject_reason": "",
             "cg_iters": 0,
             "cg_residual": "",
             "linear_residual_abs": "",
@@ -1168,6 +1316,423 @@ def eg_fallback(
     )
 
 
+
+
+def ppa_mu(k: int, params: AlgorithmParams) -> float:
+    beta = float(params.ppa_beta)
+    return float(max(params.ppa_kappa1 * float(k + 1) ** beta, params.mu_min))
+
+
+def ppa_multiplier_mu(k: int, params: AlgorithmParams, mu_w: float) -> float:
+    if params.ppa_mu_lambda is None:
+        return float(mu_w)
+    _ = k
+    return float(max(float(params.ppa_mu_lambda), params.mu_min))
+
+
+def ppa_target_summable(k: int, params: AlgorithmParams) -> float:
+    if params.ppa_target_summable_eps0 is None:
+        return math.inf
+    eps0 = float(params.ppa_target_summable_eps0)
+    if eps0 < 0.0:
+        raise ValueError("ppa_target_summable_eps0 must be nonnegative")
+    delta = float(params.ppa_target_summable_delta)
+    return float(eps0 / max(float(k + 1) ** (1.0 + delta), np.finfo(float).tiny))
+
+
+def ppa_target(mu_w: float, rk: float | None, params: AlgorithmParams, k: int | None = None) -> float:
+    mu_w = float(max(mu_w, np.finfo(float).tiny))
+    target = float(params.ppa_c * mu_w ** -2)
+    if rk is not None and math.isfinite(float(rk)):
+        rk_float = float(rk)
+        if params.ppa_target_rel is not None:
+            target = min(target, float(params.ppa_target_rel) * rk_float)
+        if params.ppa_target_quad is not None:
+            target = min(target, float(params.ppa_target_quad) * rk_float * rk_float)
+    if k is not None:
+        target = min(target, ppa_target_summable(int(k), params))
+    return float(max(target, 0.0))
+
+
+def ppa_target_practical(mu_w: float, rk: float | None, params: AlgorithmParams, k: int | None = None) -> float:
+    target = ppa_target(mu_w, rk, params, k)
+    floor = float(params.ppa_inner_abs_floor)
+    if floor > 0.0:
+        target = max(target, floor)
+    return float(target)
+
+
+def ppa_residual_envelope(    residual_history: list[float],
+    k: int,
+    params: AlgorithmParams,
+) -> tuple[float, bool, float, float]:
+    window = int(params.ppa_envelope_window)
+    if window <= 0:
+        return math.inf, True, 0.0, 0.0
+    finite_history = [float(v) for v in residual_history[-window:] if math.isfinite(float(v))]
+    if not finite_history:
+        return math.inf, True, 0.0, 0.0
+    delta = float(params.ppa_envelope_delta)
+    denom = max(float(k + 1) ** (1.0 + delta), np.finfo(float).tiny)
+    xi = float(params.ppa_envelope_xi0) / denom
+    eps = float(params.ppa_envelope_eps0) / denom
+    bound = (1.0 + max(xi, 0.0)) * max(finite_history) + max(eps, 0.0)
+    return float(bound), True, float(xi), float(eps)
+
+
+def ppa_retry_attempt_params(params: AlgorithmParams, ppa_index: int, attempt: int) -> AlgorithmParams:
+    attempt = max(0, int(attempt))
+    if attempt == 0:
+        return params
+    beta = float(params.ppa_beta)
+    index_scale = max(float(ppa_index + 1) ** beta, np.finfo(float).tiny)
+    mu_trial = ppa_mu(ppa_index, params) * (float(params.ppa_retry_gamma_mu) ** attempt)
+    inner_trial = int(math.ceil(max(1.0, float(params.ppa_max_inner_iters)) * (float(params.ppa_retry_inner_growth) ** attempt)))
+    return replace(
+        params,
+        ppa_kappa1=float(mu_trial / index_scale),
+        ppa_max_inner_iters=max(1, inner_trial),
+    )
+
+def ppa_projected_multiplier(
+    problem: SpectralProblem,
+    w: Array,
+    lam_old: Array,
+    mu_lambda: float,
+) -> tuple[Array, ProjectionResult]:
+    alpha = 1.0 / max(float(mu_lambda), np.finfo(float).tiny)
+    proj = problem.project_lambda(lam_old + alpha * problem.losses(w))
+    return proj.value, proj
+
+
+def ppa_reduced_gradient(
+    problem: SpectralProblem,
+    w: Array,
+    w_old: Array,
+    lam_old: Array,
+    mu_w: float,
+    mu_lambda: float | None = None,
+) -> tuple[Array, Array, ProjectionResult]:
+    mu_lam = float(mu_w if mu_lambda is None else mu_lambda)
+    lam, proj = ppa_projected_multiplier(problem, w, lam_old, mu_lam)
+    grad = float(mu_w) * (w - w_old) + problem.loss.weighted_grad(w, lam)
+    return grad, lam, proj
+
+
+def ppa_hessian_matvec(
+    problem: SpectralProblem,
+    w: Array,
+    lam_old: Array,
+    mu_w: float,
+    v: Array,
+    lam: Array | None = None,
+    proj: ProjectionResult | None = None,
+    mu_lambda: float | None = None,
+) -> Array:
+    mu_lam = float(mu_w if mu_lambda is None else mu_lambda)
+    if lam is None or proj is None:
+        lam, proj = ppa_projected_multiplier(problem, w, lam_old, mu_lam)
+    B = problem.loss.grad_matrix(w)
+    bv = B @ v
+    return float(mu_w) * v + problem.loss.hessian_weighted_matvec(w, lam, v) + (B.T @ apply_hs_jacobian_fast(bv, proj)) / max(mu_lam, np.finfo(float).tiny)
+
+
+def ppa_objective(
+    problem: SpectralProblem,
+    w: Array,
+    w_old: Array,
+    lam_old: Array,
+    mu_w: float,
+    mu_lambda: float | None = None,
+) -> float:
+    mu_w = float(mu_w)
+    mu_lam = float(mu_w if mu_lambda is None else mu_lambda)
+    alpha = 1.0 / max(mu_lam, np.finfo(float).tiny)
+    losses = problem.losses(w)
+    y = lam_old + alpha * losses
+    proj = problem.project_lambda(y)
+    dist_sq = float(np.linalg.norm(y - proj.value) ** 2)
+    envelope = 0.5 * mu_lam * float(y @ y) - 0.5 * mu_lam * dist_sq - 0.5 * mu_lam * float(lam_old @ lam_old)
+    return float(0.5 * mu_w * np.linalg.norm(w - w_old) ** 2 + problem.loss.ridge_value(w) + envelope)
+
+
+def ppa_reduced_residual_norm(problem: SpectralProblem, w: Array, w_old: Array, lam: Array, mu_w: float) -> float:
+    return float(np.linalg.norm(float(mu_w) * (w - w_old) + problem.loss.weighted_grad(w, lam)))
+
+
+def _cg_solve_ppa(operator: LinearOperator, rhs: Array, params: AlgorithmParams) -> tuple[Array, int, int]:
+    cg_iters = 0
+
+    def callback(_: Array) -> None:
+        nonlocal cg_iters
+        cg_iters += 1
+
+    maxiter = params.ppa_cg_maxiter or max(20, 5 * rhs.size)
+    try:
+        sol, info = cg(operator, rhs, rtol=params.ppa_cg_rtol, atol=params.ppa_cg_atol, maxiter=maxiter, callback=callback)
+    except TypeError:
+        sol, info = cg(operator, rhs, tol=params.ppa_cg_rtol, maxiter=maxiter, callback=callback)
+    return np.asarray(sol, dtype=float), int(cg_iters), int(info)
+
+
+def ppa_fallback_one_shot(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    k: int,
+    params: AlgorithmParams,
+    rk: float | None = None,
+    target_override: float | None = None,
+) -> PPAResult:
+    w_old = np.asarray(w, dtype=float).copy()
+    lam_old = np.asarray(lam, dtype=float).copy()
+    mu_w = ppa_mu(k, params)
+    mu_lam = ppa_multiplier_mu(k, params, mu_w)
+    alpha = 1.0 / max(mu_lam, np.finfo(float).tiny)
+    lam_bar, proj = ppa_projected_multiplier(problem, w_old, lam_old, mu_lam)
+    B = problem.loss.grad_matrix(w_old)
+    rhs = -problem.loss.weighted_grad(w_old, lam_bar)
+
+    def matvec(v: Array) -> Array:
+        return float(mu_w) * v + problem.loss.hessian_weighted_matvec(w_old, lam_bar, v) + alpha * (B.T @ apply_hs_jacobian_fast(B @ v, proj))
+
+    operator = LinearOperator((problem.d, problem.d), matvec=matvec, dtype=float)
+    step, cg_iters, info = _cg_solve_ppa(operator, rhs, params)
+    status = "PPA_ONESHOT_SUCCESS" if info == 0 else f"PPA_ONESHOT_CG_INFO_{info}"
+    if info != 0 or not np.all(np.isfinite(step)):
+        step = rhs / max(mu_w, np.finfo(float).tiny)
+        status = "PPA_ONESHOT_GRADIENT_FALLBACK"
+    w_new = w_old + step
+    lam_new = problem.project_lambda(lam_old + alpha * problem.losses(w_new)).value
+    ppa_residual = ppa_reduced_residual_norm(problem, w_new, w_old, lam_new, mu_w)
+    if target_override is None:
+        target = ppa_target_practical(mu_w, rk, params, k)
+    else:
+        target = float(max(float(target_override), 0.0))
+    residual_norm = problem.residual_norm(w_new, lam_new)
+    return PPAResult(
+        w=w_new,
+        lam=lam_new,
+        mu=mu_w,
+        mu_lambda=mu_lam,
+        alpha=alpha,
+        residual_norm=residual_norm,
+        ppa_residual=ppa_residual,
+        target=target,
+        accepted=bool(ppa_residual <= target),
+        inner_iters=1,
+        cg_iters_total=cg_iters,
+        line_search_backtracks=0,
+        projection_calls=2,
+        status=status,
+        mode="one_shot",
+        target_summable=ppa_target_summable(k, params),
+    )
+
+def ppa_fallback_inner(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    k: int,
+    params: AlgorithmParams,
+    rk: float | None = None,
+    target_override: float | None = None,
+) -> PPAResult:
+    w_old = np.asarray(w, dtype=float).copy()
+    lam_old = np.asarray(lam, dtype=float).copy()
+    mu_w = ppa_mu(k, params)
+    mu_lam = ppa_multiplier_mu(k, params, mu_w)
+    alpha = 1.0 / max(mu_lam, np.finfo(float).tiny)
+    if target_override is None:
+        target = ppa_target_practical(mu_w, rk, params, k)
+    else:
+        target = float(max(float(target_override), 0.0))
+    projection_calls = 0
+    cg_iters_total = 0
+    backtracks = 0
+    status = "PPA_INNER_MAX_INNER"
+    if params.ppa_use_one_shot_init:
+        one = ppa_fallback_one_shot(problem, w_old, lam_old, k, params, rk, target_override=target)
+        w_cur = one.w.copy()
+        projection_calls += one.projection_calls
+        cg_iters_total += one.cg_iters_total
+        backtracks += one.line_search_backtracks
+        if one.accepted:
+            return PPAResult(
+                w=one.w,
+                lam=one.lam,
+                mu=one.mu,
+                mu_lambda=one.mu_lambda,
+                alpha=one.alpha,
+                residual_norm=one.residual_norm,
+                ppa_residual=one.ppa_residual,
+                target=one.target,
+                accepted=True,
+                inner_iters=1,
+                cg_iters_total=cg_iters_total,
+                line_search_backtracks=backtracks,
+                projection_calls=projection_calls,
+                status="PPA_INNER_ONESHOT_ACCEPTED",
+                mode="inner",
+                target_summable=ppa_target_summable(k, params),
+            )
+    else:
+        w_cur = w_old.copy()
+
+    inner_done = 0
+    for inner in range(max(1, int(params.ppa_max_inner_iters))):
+        inner_done = inner + 1
+        G, lam_cur, proj = ppa_reduced_gradient(problem, w_cur, w_old, lam_old, mu_w, mu_lam)
+        projection_calls += 1
+        Gnorm = float(np.linalg.norm(G))
+        if not math.isfinite(Gnorm):
+            status = "PPA_INNER_NONFINITE"
+            break
+        if Gnorm <= target:
+            status = "PPA_INNER_SUCCESS"
+            break
+
+        def matvec(v: Array) -> Array:
+            return ppa_hessian_matvec(problem, w_cur, lam_old, mu_w, v, lam_cur, proj, mu_lam)
+
+        operator = LinearOperator((problem.d, problem.d), matvec=matvec, dtype=float)
+        step, cg_iters, info = _cg_solve_ppa(operator, -G, params)
+        cg_iters_total += cg_iters
+        if info != 0 or not np.all(np.isfinite(step)):
+            step = -G / max(mu_w, np.finfo(float).tiny)
+            status = f"PPA_INNER_CG_FALLBACK_{info}"
+        descent = float(G @ step)
+        if not math.isfinite(descent) or descent >= 0.0:
+            step = -G / max(mu_w, np.finfo(float).tiny)
+            descent = float(G @ step)
+            status = "PPA_INNER_GRADIENT_DESCENT_FALLBACK"
+
+        psi0 = ppa_objective(problem, w_cur, w_old, lam_old, mu_w, mu_lam)
+        accepted_step = False
+        step_size = 1.0
+        while step_size >= params.ppa_min_line_search_step:
+            w_trial = w_cur + step_size * step
+            psi_trial = ppa_objective(problem, w_trial, w_old, lam_old, mu_w, mu_lam)
+            projection_calls += 1
+            if math.isfinite(psi_trial) and psi_trial <= psi0 + params.ppa_armijo_c * step_size * descent:
+                w_cur = w_trial
+                accepted_step = True
+                break
+            step_size *= params.ppa_line_search_shrink
+            backtracks += 1
+        if not accepted_step:
+            w_cur = w_cur + params.ppa_min_line_search_step * step
+            status = "PPA_INNER_MIN_STEP"
+
+    lam_new = problem.project_lambda(lam_old + alpha * problem.losses(w_cur)).value
+    projection_calls += 1
+    ppa_residual = ppa_reduced_residual_norm(problem, w_cur, w_old, lam_new, mu_w)
+    accepted = bool(ppa_residual <= target)
+    if accepted and not status.startswith("PPA_INNER_ONESHOT"):
+        status = "PPA_INNER_SUCCESS"
+    residual_norm = problem.residual_norm(w_cur, lam_new)
+    return PPAResult(
+        w=w_cur,
+        lam=lam_new,
+        mu=mu_w,
+        mu_lambda=mu_lam,
+        alpha=alpha,
+        residual_norm=residual_norm,
+        ppa_residual=ppa_residual,
+        target=target,
+        accepted=accepted,
+        inner_iters=inner_done,
+        cg_iters_total=cg_iters_total,
+        line_search_backtracks=backtracks,
+        projection_calls=projection_calls,
+        status=status,
+        mode="inner",
+        target_summable=ppa_target_summable(k, params),
+    )
+
+
+def ppa_fallback_lbfgs(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    k: int,
+    params: AlgorithmParams,
+    rk: float | None = None,
+    target_override: float | None = None,
+    initial_w: Array | None = None,
+) -> PPAResult:
+    w_old = np.asarray(w, dtype=float).copy()
+    lam_old = np.asarray(lam, dtype=float).copy()
+    mu_w = ppa_mu(k, params)
+    mu_lam = ppa_multiplier_mu(k, params, mu_w)
+    alpha = 1.0 / max(mu_lam, np.finfo(float).tiny)
+    if target_override is None:
+        target = ppa_target_practical(mu_w, rk, params, k)
+    else:
+        target = float(max(float(target_override), 0.0))
+    if initial_w is None:
+        x0 = w_old.copy()
+    else:
+        x0 = np.asarray(initial_w, dtype=float).copy()
+        if x0.shape != w_old.shape or not np.all(np.isfinite(x0)):
+            x0 = w_old.copy()
+    evals = 0
+
+    def fun_and_grad(x: Array) -> tuple[float, Array]:
+        nonlocal evals
+        evals += 1
+        value = ppa_objective(problem, x, w_old, lam_old, mu_w, mu_lam)
+        grad, _, _ = ppa_reduced_gradient(problem, x, w_old, lam_old, mu_w, mu_lam)
+        if not math.isfinite(float(value)) or not np.all(np.isfinite(grad)):
+            value = np.finfo(float).max
+            grad = np.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
+        return float(value), np.asarray(grad, dtype=float)
+
+    gtol = max(float(target), float(params.ppa_cg_atol), np.finfo(float).eps)
+    try:
+        result = minimize(
+            fun_and_grad,
+            x0,
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": max(1, int(params.ppa_robust_maxiter)), "gtol": gtol, "ftol": 0.0, "maxls": 50},
+        )
+        w_new = np.asarray(result.x, dtype=float)
+        nit = int(getattr(result, "nit", 0))
+        status_code = int(getattr(result, "status", -1))
+        status = "PPA_ROBUST_SUCCESS" if bool(getattr(result, "success", False)) else f"PPA_ROBUST_STATUS_{status_code}"
+    except Exception as exc:
+        w_new = x0.copy()
+        nit = 0
+        status = f"PPA_ROBUST_EXCEPTION_{type(exc).__name__}"
+    if not np.all(np.isfinite(w_new)):
+        w_new = x0.copy()
+        status = "PPA_ROBUST_NONFINITE"
+    lam_new = problem.project_lambda(lam_old + alpha * problem.losses(w_new)).value
+    ppa_residual = ppa_reduced_residual_norm(problem, w_new, w_old, lam_new, mu_w)
+    accepted = bool(ppa_residual <= target)
+    if accepted:
+        status = "PPA_ROBUST_SUCCESS"
+    residual_norm = problem.residual_norm(w_new, lam_new)
+    return PPAResult(
+        w=w_new,
+        lam=lam_new,
+        mu=mu_w,
+        mu_lambda=mu_lam,
+        alpha=alpha,
+        residual_norm=residual_norm,
+        ppa_residual=ppa_residual,
+        target=target,
+        accepted=accepted,
+        inner_iters=nit,
+        cg_iters_total=0,
+        line_search_backtracks=0,
+        projection_calls=2 * evals + 1,
+        status=status,
+        mode="robust",
+        target_summable=ppa_target_summable(k, params),
+    )
+
 def run_method(
     problem: SpectralProblem,
     method: str,
@@ -1213,6 +1778,7 @@ def run_method(
     deadline = perf_counter() + params.time_limit if params.time_limit and params.time_limit > 0 else None
     profiles_written = 0
     trial_log_rows: list[dict[str, object]] = []
+    ppa_fallback_count = 0
     theta_k = initial_theta(params)
     kappa_mu_k = initial_kappa(params)
 
@@ -1367,6 +1933,29 @@ def run_method(
             "eg_final_ratio": "",
             "eg_target_met": "",
         }
+        ppa_stats: dict[str, int | float | str | bool] = {
+            "ppa_mu": "",
+            "ppa_mu_lambda": "",
+            "ppa_alpha": "",
+            "ppa_residual": "",
+            "ppa_target": "",
+            "ppa_target_summable": "",
+            "ppa_envelope_bound": "",
+            "ppa_envelope_passed": "",
+            "ppa_envelope_xi": "",
+            "ppa_envelope_eps": "",
+            "ppa_residual_scaled": "",
+            "ppa_inner_iters": 0,
+            "ppa_cg_iters_total": 0,
+            "ppa_line_search_backtracks": 0,
+            "ppa_status": "",
+            "ppa_mode": "",
+            "accepted_ppa_tolerance": "",
+            "ppa_retry_attempts": 0,
+            "ppa_retry_status": "",
+            "ppa_retry_final_reject_reason": "",
+            "projection_calls": 0,
+        }
         cg_iters = 0
         cg_residual: float | str = ""
         linear_residual_abs: float | str = ""
@@ -1471,6 +2060,7 @@ def run_method(
                     full_accepted = bool(compat_pass and residual_pass)
                     reject_reason = _reason(compat_pass, residual_pass)
                 if active_params.write_trial_log:
+                    lin_diag = linearization_residual_diagnostics(problem, w, lam, direction)
                     trial_log_rows.append(
                         {
                             "problem_id": problem.problem_id,
@@ -1495,11 +2085,20 @@ def run_method(
                             "reject_reason": reject_reason,
                             "cg_iters": cg_iters,
                             "cg_residual": cg_residual,
+                            "direction_norm": float(lin_diag["direction_norm"]),
+                            "direction_over_r": float(lin_diag["direction_norm"]) / max(float(rk), 1e-300),
                             "linear_residual_abs": linear_residual_abs,
                             "linear_forcing_bound": linear_forcing_bound,
                             "linear_forcing_ratio": linear_forcing_ratio,
                             "linear_forcing_effective_bound": linear_forcing_effective_bound,
                             "linear_forcing_effective_ratio": linear_forcing_effective_ratio,
+                            "regularized_linear_residual_abs_exact": float(lin_diag["regularized_linear_residual_abs_exact"]),
+                            "regularized_linear_residual_over_r2_exact": float(lin_diag["regularized_linear_residual_abs_exact"]) / max(float(rk) * float(rk), 1e-300),
+                            "unregularized_linear_residual_abs": float(lin_diag["unregularized_linear_residual_abs"]),
+                            "unregularized_linear_residual_over_r2": float(lin_diag["unregularized_linear_residual_abs"]) / max(float(rk) * float(rk), 1e-300),
+                            "mu_direction_norm": float(lin_diag["mu_direction_norm"]),
+                            "mu_direction_norm_over_r2": float(lin_diag["mu_direction_norm"]) / max(float(rk) * float(rk), 1e-300),
+                            "mu_over_r": float(direction.mu) / max(float(rk), 1e-300),
                             "forcing_floor_active": forcing_floor_active,
                             "hvp_calls": hvp_calls,
                             "projection_calls": int(full_trial["projection_calls"]),
@@ -1519,7 +2118,7 @@ def run_method(
                         full_accepted = False
                         reject_reason = "spd_or_feasibility"
 
-                if full_accepted and method in {"hybrid_full", "ssn_always_full"}:
+                if full_accepted and method in FULL_STEP_METHODS:
                     event = "SSN_FULL"
                     line_j = 0
                     alpha = 1.0
@@ -1634,11 +2233,121 @@ def run_method(
                     if active_params.use_ssn0516_mu:
                         kappa_mu_next, kappa_mu_event = update_ssn0516_kappa(kappa_mu_current, math.nan, active_params)
                     theta_updated = True
-                w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
-                projection_calls += int(eg_stats["projection_calls"])
-                event = "EG_FALLBACK"
-                if strict_eg_active:
-                    strict_eg_remaining = max(0, strict_eg_remaining - 1)
+                if method in PPA_METHODS:
+                    ppa_index = ppa_fallback_count if active_params.ppa_mu_use_fallback_count or method in BLOCK_PPA_METHODS else k
+                    retry_max = max(1, int(active_params.ppa_retry_max_attempts))
+                    retry_enabled = retry_max > 1
+                    fixed_target = None
+                    if active_params.ppa_retry_fixed_target:
+                        base_mu = ppa_mu(ppa_index, active_params)
+                        fixed_target = ppa_target_practical(base_mu, float(rk), active_params, ppa_index)
+                    ppa: PPAResult | None = None
+                    ppa_accepted = False
+                    ppa_projection_calls_total = 0
+                    ppa_inner_iters_total = 0
+                    ppa_cg_iters_total = 0
+                    ppa_backtracks_total = 0
+                    retry_attempts_used = 0
+                    ppa_reject_reason = ""
+                    for retry_attempt in range(retry_max):
+                        retry_attempts_used = retry_attempt + 1
+                        attempt_params = ppa_retry_attempt_params(active_params, ppa_index, retry_attempt) if retry_enabled else active_params
+                        attempt_target = fixed_target if fixed_target is not None else None
+                        if method in {"hybrid_ppa_inner", "hybrid_ppa_block_inner"}:
+                            attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                        else:
+                            attempt_ppa = ppa_fallback_one_shot(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                            if attempt_params.ppa_escalate_to_inner and not attempt_ppa.accepted:
+                                attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                        attempt_projection_calls = int(attempt_ppa.projection_calls)
+                        attempt_inner_iters = int(attempt_ppa.inner_iters)
+                        attempt_cg_iters = int(attempt_ppa.cg_iters_total)
+                        attempt_backtracks = int(attempt_ppa.line_search_backtracks)
+                        if active_params.ppa_retry_robust_phase and not attempt_ppa.accepted:
+                            robust_ppa = ppa_fallback_lbfgs(
+                                problem,
+                                w,
+                                lam,
+                                ppa_index,
+                                attempt_params,
+                                float(rk),
+                                target_override=attempt_target,
+                                initial_w=attempt_ppa.w,
+                            )
+                            attempt_projection_calls += int(robust_ppa.projection_calls)
+                            attempt_inner_iters += int(robust_ppa.inner_iters)
+                            attempt_cg_iters += int(robust_ppa.cg_iters_total)
+                            attempt_backtracks += int(robust_ppa.line_search_backtracks)
+                            attempt_ppa = robust_ppa
+                        envelope_bound, _, envelope_xi, envelope_eps = ppa_residual_envelope(residual_history, k, active_params)
+                        envelope_passed = bool(float(attempt_ppa.residual_norm) <= envelope_bound)
+                        attempt_ppa.envelope_bound = envelope_bound
+                        attempt_ppa.envelope_passed = envelope_passed
+                        attempt_ppa.envelope_xi = envelope_xi
+                        attempt_ppa.envelope_eps = envelope_eps
+                        ppa_projection_calls_total += attempt_projection_calls
+                        ppa_inner_iters_total += attempt_inner_iters
+                        ppa_cg_iters_total += attempt_cg_iters
+                        ppa_backtracks_total += attempt_backtracks
+                        ppa = attempt_ppa
+                        certificate_ok = (not active_params.ppa_reject_failed_certificate) or bool(ppa.accepted)
+                        if certificate_ok and envelope_passed:
+                            ppa_accepted = True
+                            ppa_reject_reason = ""
+                            break
+                        ppa_reject_reason = "ppa_certificate_failed" if not certificate_ok else "ppa_residual_envelope_failed"
+                        if deadline is not None and perf_counter() >= deadline:
+                            ppa_reject_reason = "ppa_retry_time_limit"
+                            break
+                    if ppa is None:
+                        event = "FAIL"
+                        reject_reason = "ppa_retry_no_attempt"
+                    else:
+                        ppa_stats = {
+                            "ppa_mu": ppa.mu,
+                            "ppa_mu_lambda": ppa.mu_lambda,
+                            "ppa_alpha": ppa.alpha,
+                            "ppa_residual": ppa.ppa_residual,
+                            "ppa_target": ppa.target,
+                            "ppa_target_summable": ppa.target_summable,
+                            "ppa_envelope_bound": ppa.envelope_bound,
+                            "ppa_envelope_passed": ppa.envelope_passed,
+                            "ppa_envelope_xi": ppa.envelope_xi,
+                            "ppa_envelope_eps": ppa.envelope_eps,
+                            "ppa_residual_scaled": ppa.ppa_residual * ppa.mu * ppa.mu,
+                            "ppa_inner_iters": ppa_inner_iters_total,
+                            "ppa_cg_iters_total": ppa_cg_iters_total,
+                            "ppa_line_search_backtracks": ppa_backtracks_total,
+                            "ppa_status": ppa.status,
+                            "ppa_mode": ppa.mode,
+                            "accepted_ppa_tolerance": ppa.accepted,
+                            "ppa_retry_attempts": retry_attempts_used,
+                            "ppa_retry_status": "accepted" if ppa_accepted else "exhausted",
+                            "ppa_retry_final_reject_reason": ppa_reject_reason,
+                            "projection_calls": ppa_projection_calls_total,
+                        }
+                        projection_calls += int(ppa_projection_calls_total)
+                        if ppa_accepted:
+                            w = np.asarray(ppa.w, dtype=float)
+                            lam = np.asarray(ppa.lam, dtype=float)
+                            event = "PPA_FALLBACK"
+                        elif retry_enabled and not active_params.ppa_retry_exhausted_to_eg:
+                            event = "FAIL"
+                            reject_reason = ppa_reject_reason or "ppa_retry_exhausted"
+                        else:
+                            reject_reason = ppa_reject_reason or "ppa_certificate_failed"
+                            w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
+                            projection_calls += int(eg_stats["projection_calls"])
+                            event = "EG_FALLBACK"
+                            if strict_eg_active:
+                                strict_eg_remaining = max(0, strict_eg_remaining - 1)
+                    ppa_fallback_count += 1
+                else:
+                    w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
+                    projection_calls += int(eg_stats["projection_calls"])
+                    event = "EG_FALLBACK"
+                    if strict_eg_active:
+                        strict_eg_remaining = max(0, strict_eg_remaining - 1)
             if theta_updated:
                 theta_k = float(theta_next)
                 if active_params.use_ssn0516_mu:
@@ -1700,6 +2409,26 @@ def run_method(
                 "eg_target_residual": eg_stats.get("eg_target_residual", ""),
                 "eg_final_ratio": eg_stats.get("eg_final_ratio", ""),
                 "eg_target_met": eg_stats.get("eg_target_met", ""),
+                "ppa_mu": ppa_stats.get("ppa_mu", ""),
+                "ppa_mu_lambda": ppa_stats.get("ppa_mu_lambda", ""),
+                "ppa_alpha": ppa_stats.get("ppa_alpha", ""),
+                "ppa_residual": ppa_stats.get("ppa_residual", ""),
+                "ppa_target": ppa_stats.get("ppa_target", ""),
+                "ppa_target_summable": ppa_stats.get("ppa_target_summable", ""),
+                "ppa_envelope_bound": ppa_stats.get("ppa_envelope_bound", ""),
+                "ppa_envelope_passed": ppa_stats.get("ppa_envelope_passed", ""),
+                "ppa_envelope_xi": ppa_stats.get("ppa_envelope_xi", ""),
+                "ppa_envelope_eps": ppa_stats.get("ppa_envelope_eps", ""),
+                "ppa_residual_scaled": ppa_stats.get("ppa_residual_scaled", ""),
+                "ppa_inner_iters": ppa_stats.get("ppa_inner_iters", 0),
+                "ppa_cg_iters_total": ppa_stats.get("ppa_cg_iters_total", 0),
+                "ppa_line_search_backtracks": ppa_stats.get("ppa_line_search_backtracks", 0),
+                "ppa_status": ppa_stats.get("ppa_status", ""),
+                "ppa_mode": ppa_stats.get("ppa_mode", ""),
+                "accepted_ppa_tolerance": ppa_stats.get("accepted_ppa_tolerance", ""),
+                "ppa_retry_attempts": ppa_stats.get("ppa_retry_attempts", 0),
+                "ppa_retry_status": ppa_stats.get("ppa_retry_status", ""),
+                "ppa_retry_final_reject_reason": ppa_stats.get("ppa_retry_final_reject_reason", ""),
                 "cg_iters": cg_iters,
                 "cg_residual": cg_residual,
                 "linear_residual_abs": linear_residual_abs,
