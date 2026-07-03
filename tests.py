@@ -17,6 +17,11 @@ from .algorithms import (
     eg_inner_limit,
     eg_target_reached,
     initial_theta,
+    ppa_fallback_inner,
+    ppa_fallback_one_shot,
+    ppa_hessian_matvec,
+    ppa_objective,
+    ppa_reduced_gradient,
     regularization_mu,
     run_method,
     update_theta,
@@ -289,12 +294,74 @@ def diagnostic_field_tests() -> list[dict[str, object]]:
     return rows
 
 
+def ppa_gradient_tests(rng: np.random.Generator) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    loss, _ = make_squared_loss(48, 6, 918, kappa=8.0, tau_tie=1e-3, reg=1e-4)
+    problem = SpectralProblem("ppa_gradient_test", loss, make_spectrum("exp_decay", loss.n, 4.0), 918)
+    w_old = 0.1 * rng.normal(size=problem.d)
+    lam_old = problem.restored_lambda(w_old, problem.sigma.copy()).value
+    w = w_old + 0.03 * rng.normal(size=problem.d)
+    v = rng.normal(size=problem.d)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    mu = 7.5
+    eps = 1e-6
+    grad, _, _ = ppa_reduced_gradient(problem, w, w_old, lam_old, mu)
+    fd = (ppa_objective(problem, w + eps * v, w_old, lam_old, mu) - ppa_objective(problem, w - eps * v, w_old, lam_old, mu)) / (2.0 * eps)
+    err = abs(float(grad @ v) - fd)
+    rows.append(_record("ppa_reduced_gradient_fd", err < 5e-5, err))
+    return rows
+
+
+def ppa_hessian_tests(rng: np.random.Generator) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    loss, _ = make_squared_loss(50, 6, 919, kappa=6.0, tau_tie=1e-3, reg=1e-4)
+    problem = SpectralProblem("ppa_hessian_test", loss, make_spectrum("exp_decay", loss.n, 3.0), 919)
+    w_old = 0.1 * rng.normal(size=problem.d)
+    lam_old = problem.restored_lambda(w_old, problem.sigma.copy()).value
+    w = w_old + 0.02 * rng.normal(size=problem.d)
+    v = rng.normal(size=problem.d)
+    v /= max(float(np.linalg.norm(v)), 1e-12)
+    mu = 9.0
+    eps = 1e-6
+    hv = ppa_hessian_matvec(problem, w, lam_old, mu, v)
+    gp, _, _ = ppa_reduced_gradient(problem, w + eps * v, w_old, lam_old, mu)
+    gm, _, _ = ppa_reduced_gradient(problem, w - eps * v, w_old, lam_old, mu)
+    fd = (gp - gm) / (2.0 * eps)
+    err = float(np.linalg.norm(hv - fd) / max(1.0, np.linalg.norm(fd)))
+    rows.append(_record("ppa_hessian_matvec_fd", err < 2e-4, err))
+    return rows
+
+
+def ppa_fallback_tests(rng: np.random.Generator) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    loss, _ = make_squared_loss(44, 5, 920, kappa=12.0, tau_tie=1e-4, reg=1e-4)
+    problem = SpectralProblem("ppa_fallback_test", loss, make_spectrum("topk", loss.n, 0.15), 920)
+    w = 0.15 * rng.normal(size=problem.d)
+    lam = problem.restored_lambda(w, problem.sigma.copy()).value
+    params = AlgorithmParams(
+        ppa_kappa1=5.0,
+        ppa_beta=0.5,
+        ppa_c=10.0,
+        ppa_max_inner_iters=4,
+        ppa_cg_rtol=1e-10,
+        ppa_cg_atol=1e-12,
+    )
+    one = ppa_fallback_one_shot(problem, w, lam, 0, params)
+    inner = ppa_fallback_inner(problem, w, lam, 0, params)
+    one_feas = feasibility_violations(one.lam, problem.sigma)["max"]
+    inner_feas = feasibility_violations(inner.lam, problem.sigma)["max"]
+    rows.append(_record("ppa_one_shot_finite", np.isfinite(one.residual_norm) and np.isfinite(one.ppa_residual), one.ppa_residual))
+    rows.append(_record("ppa_inner_finite", np.isfinite(inner.residual_norm) and np.isfinite(inner.ppa_residual), inner.ppa_residual))
+    rows.append(_record("ppa_multiplier_feasible", max(one_feas, inner_feas) < 1e-8, max(one_feas, inner_feas)))
+    rows.append(_record("ppa_certificate_scaled_finite", np.isfinite(one.ppa_residual * one.mu * one.mu) and np.isfinite(inner.ppa_residual * inner.mu * inner.mu), ""))
+    return rows
+
 def trace_tests() -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     loss, _ = make_squared_loss(30, 4, 321, kappa=10.0, tau_tie=1e-6, reg=1e-5)
     problem = SpectralProblem("trace_test", loss, make_spectrum("topk", loss.n, 0.1), 321)
     params = AlgorithmParams(max_outer=5, max_inner=80, time_limit=5.0, tol=1e-12)
-    for method in ["eg_only", "hybrid_full", "hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only"]:
+    for method in ["eg_only", "hybrid_full", "hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only", "hybrid_ppa_one_shot", "hybrid_ppa_inner", "hybrid_ppa_block_inner"]:
         trace = run_method(problem, method, params)
         rows.append(_record(f"trace_events_{method}", allowed_trace_events(trace), len(trace)))
         active = [row for row in trace if row.get("event_type") not in {"INIT", "STOP"}]
@@ -311,6 +378,14 @@ def trace_tests() -> list[dict[str, object]]:
         eg_rows = [row for row in active if row.get("event_type") == "EG_FALLBACK"]
         eg_status_ok = all(str(row.get("eg_fallback_status", "")).startswith("EG_FALLBACK_") for row in eg_rows)
         rows.append(_record(f"trace_eg_status_{method}", eg_status_ok, len(eg_rows)))
+        ppa_rows = [row for row in active if row.get("event_type") == "PPA_FALLBACK"]
+        ppa_status_ok = all(
+            str(row.get("ppa_status", "")).startswith("PPA_")
+            and isinstance(row.get("ppa_residual_scaled"), (int, float))
+            and "accepted_ppa_tolerance" in row
+            for row in ppa_rows
+        )
+        rows.append(_record(f"trace_ppa_status_{method}", ppa_status_ok, len(ppa_rows)))
         trial_rows = [
             row
             for row in active
@@ -341,7 +416,7 @@ def trace_tests() -> list[dict[str, object]]:
 def run_all_tests(output_root: Path) -> pd.DataFrame:
     rng = np.random.default_rng(20260529)
     rows: list[dict[str, object]] = []
-    for func in [projection_tests, hs_jacobian_tests, loss_tests, ridge_convention_tests, residual_schur_tests]:
+    for func in [projection_tests, hs_jacobian_tests, loss_tests, ridge_convention_tests, residual_schur_tests, ppa_gradient_tests, ppa_hessian_tests, ppa_fallback_tests]:
         rows.extend(func(rng))
     rows.extend(hs_candidate_projector_tests())
     rows.extend(theta_tests())
