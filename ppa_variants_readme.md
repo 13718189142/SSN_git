@@ -43,8 +43,8 @@ baseline in any table.
 
 ## Variant 2: Fixed-Target Certified PPA Retry
 
-This is the strongest practical version tested so far.  Use it when the goal is
-high reliability under fixed time budgets.
+This is the default practical SSN+PPA version.  Use it when the goal is high
+reliability under fixed time budgets.
 
 State update:
 
@@ -82,11 +82,12 @@ Recommended practical parameters:
 | Parameter | Value |
 |---|---|
 | `ppa_beta` | `0.0` |
-| `ppa_kappa1` | `0.02` |
+| `ppa_kappa1` | `0.002` |
 | `ppa_c` | `0.01` |
-| `ppa_target_rel` | `0.1` |
+| `ppa_target_rel` | `0.5` |
 | `ppa_target_quad` | `None` |
 | `ppa_target_summable_eps0` | `1.0` |
+| `ppa_target_summable_delta` | `0.1` |
 | `ppa_mu_use_fallback_count` | `True` |
 | `ppa_retry_max_attempts` | `8` |
 | `ppa_retry_gamma_mu` | `2.0` |
@@ -94,11 +95,25 @@ Recommended practical parameters:
 | `ppa_retry_fixed_target` | `True` |
 | `ppa_inner_abs_floor` | `1e-12` |
 | `ppa_retry_robust_phase` | `True` |
+| `ppa_robust_maxiter` | `200` |
 | `ppa_retry_exhausted_to_eg` | `False` |
+| `ppa_repair_steps` | `0` by default |
+| `max_outer` | `1000000` for the 12-case README comparison |
 
 Do not use a hard `10 r_k^2` PPA target in the main retry variant.  That
 quadratic forcing is natural for local SSN steps, but it is too strict for PPA
 as a global repair step.
+
+Evidence for this default:
+
+- `outputs/readme_algorithm_compare_tunedppa_ssn0516bare`: `SSN+PPA` reached
+  `12/12` on the 12 README main cases at `tol=1e-12`.
+- `outputs/readme_algorithm_compare_l5_20260703`: the later `L=5` repair probe
+  is useful diagnostically but should not be used as the default, because its
+  `SSN+PPA` result was only `4/12`.
+- `outputs/ppa_mu_scaled_readme_20260704`: `clip c=100`, `switch 1e-2`, and
+  `switch 1e-6` also reached `12/12` for hybrid SSN+PPA.  Treat these as
+  optional mu-scaling/tail profiles rather than the default comparison setting.
 
 ## Envelope Option
 
@@ -123,4 +138,3 @@ means the envelope was not driving the numerical behavior.
   theorem discussion needs the envelope; otherwise keep the table compact.
 - Extremely hard top-k and near-tie failures should be analyzed separately as
   geometry/certificate failures, not as the main performance story.
-

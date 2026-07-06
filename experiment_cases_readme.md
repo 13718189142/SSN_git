@@ -7,14 +7,11 @@ letting pathological examples dominate the story.
 
 ## Current Data Status
 
-The current `full_exp_line` Python runners use generated finite-sample losses.
-There is no real-data loader in this worktree at the moment: no libsvm,
-OpenML, CSV, or svmlight data path is wired into `experiments.py` or
-`run_ppa_experiments.py`.
-
-Earlier notebook-side datasets such as `ad` and `svmguide1` belong to the
-ADMM/SSN_0516 workflow and should be treated as a separate real-data extension
-unless they are explicitly ported into this runner.
+The main benchmark set in this file uses generated finite-sample losses.  The
+notebook-origin `synthetic`, `ad`, and `svmguide1` cases are a separate
+real/notebook-data extension documented in `realdata_cases_readme.md`.  Do not
+mix that notebook triplet into the 12 synthetic cases below when reporting the
+main synthetic success rate.
 
 ## Main Benchmark Set
 
@@ -36,6 +33,20 @@ Recommended default success thresholds:
 - Use `1e-8` for broad algorithm screening and variant selection.
 - Use `1e-12` only for final high-accuracy confirmation, with longer time and
   outer-iteration budgets.
+
+Current default SSN+PPA comparison:
+
+- Use `run_readme_algorithm_compare.py` with its current defaults for the
+  12-case README comparison.
+- These defaults implement the tuned certified SSN+PPA retry profile from the
+  Friday-after-noon runs: fixed `mu=0.002`, `ppa_c=0.01`, `target_rel=0.5`,
+  8 retry attempts with fixed target, robust inner phase enabled, and no forced
+  multi-step PPA repair loop.
+- Historical evidence: `outputs/readme_algorithm_compare_tunedppa_ssn0516bare`
+  reached `12/12` for `SSN+PPA` at `tol=1e-12`.
+- Do not use `outputs/readme_algorithm_compare_l5_20260703` as the default
+  comparison.  That folder is a later `L=5` repair probe and is useful only for
+  diagnosing repair length; its `SSN+PPA` result was much weaker.
 
 ## Mechanism Diagnostics
 
@@ -75,6 +86,5 @@ rate.
    budgets.
 3. Tie-sweep mechanism plot using moderate `tau` values, not every degenerate
    edge case.
-4. Separate real-data extension after porting `ad`, `svmguide1`, or similar
-   datasets into a clean loader for this runner.
-
+4. Separate real/notebook-data extension using the canonical cases in
+   `realdata_cases_readme.md`.

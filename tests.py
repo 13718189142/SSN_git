@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from .algorithms import (
     AlgorithmParams,
     all_candidate_projectors,
     allowed_trace_events,
+    capr_repair_step,
     compatibility_threshold,
     compute_direction,
     eg_inner_limit,
@@ -348,12 +350,66 @@ def ppa_fallback_tests(rng: np.random.Generator) -> list[dict[str, object]]:
     )
     one = ppa_fallback_one_shot(problem, w, lam, 0, params)
     inner = ppa_fallback_inner(problem, w, lam, 0, params)
+    warm = ppa_fallback_inner(problem, w, lam, 0, params, initial_w=w + 0.01 * rng.normal(size=problem.d))
     one_feas = feasibility_violations(one.lam, problem.sigma)["max"]
     inner_feas = feasibility_violations(inner.lam, problem.sigma)["max"]
+    warm_feas = feasibility_violations(warm.lam, problem.sigma)["max"]
     rows.append(_record("ppa_one_shot_finite", np.isfinite(one.residual_norm) and np.isfinite(one.ppa_residual), one.ppa_residual))
     rows.append(_record("ppa_inner_finite", np.isfinite(inner.residual_norm) and np.isfinite(inner.ppa_residual), inner.ppa_residual))
-    rows.append(_record("ppa_multiplier_feasible", max(one_feas, inner_feas) < 1e-8, max(one_feas, inner_feas)))
+    rows.append(_record("ppa_inner_warm_start_finite", np.isfinite(warm.residual_norm) and np.isfinite(warm.ppa_residual), warm.ppa_residual))
+    rows.append(_record("ppa_multiplier_feasible", max(one_feas, inner_feas, warm_feas) < 1e-8, max(one_feas, inner_feas, warm_feas)))
     rows.append(_record("ppa_certificate_scaled_finite", np.isfinite(one.ppa_residual * one.mu * one.mu) and np.isfinite(inner.ppa_residual * inner.mu * inner.mu), ""))
+    return rows
+
+
+def capr_safety_tests(rng: np.random.Generator) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    loss, _ = make_squared_loss(36, 5, 931, kappa=8.0, tau_tie=1e-4, reg=1e-4)
+    problem = SpectralProblem("capr_safety_test", loss, make_spectrum("topk", loss.n, 0.20), 931)
+    w = 0.10 * rng.normal(size=problem.d)
+    lam = problem.restored_lambda(w, problem.sigma.copy()).value
+    rk = problem.residual_norm(w, lam)
+    params = AlgorithmParams(
+        capr_sigma_grid=(0.0, 1e-2),
+        capr_mu_profile="fixed",
+        capr_mu_fixed=4.0,
+        capr_mu_retry_cap=8.0,
+        capr_max_retry=1,
+        capr_eta_profile="linear",
+        capr_eta_floor=1e-8,
+        capr_theta_rel=1.0,
+        capr_theta_mu=1.0,
+        capr_summable_c0=1.0,
+        ppa_max_inner_iters=5,
+        ppa_cg_rtol=1e-10,
+        ppa_cg_atol=1e-12,
+        ppa_use_one_shot_init=False,
+    )
+    result = capr_repair_step(problem, w, lam, 0, params, rk, direct_only=False)
+    if result.accepted and result.ppa is not None:
+        grad, lam_check, _ = ppa_reduced_gradient(problem, result.ppa.w, w, lam, result.ppa.mu, result.ppa.mu_lambda)
+        cert = float(np.linalg.norm(grad))
+        feas = feasibility_violations(result.ppa.lam, problem.sigma)["max"]
+        rows.append(_record("capr_accept_certificate", cert <= result.ppa.target * (1.0 + 1e-10) + 1e-14, cert / max(result.ppa.target, 1e-300)))
+        rows.append(_record("capr_accept_lambda_recomputed", np.allclose(lam_check, result.ppa.lam, atol=1e-10, rtol=1e-10), float(np.linalg.norm(lam_check - result.ppa.lam))))
+        rows.append(_record("capr_accept_lambda_feasible", feas < 1e-8, feas))
+    else:
+        rows.append(_record("capr_accept_certificate", False, result.status))
+        rows.append(_record("capr_accept_lambda_recomputed", False, result.status))
+        rows.append(_record("capr_accept_lambda_feasible", False, result.status))
+
+    fail_params = replace(
+        params,
+        capr_warm_start_ppa_inner=False,
+        capr_eta_profile="quadratic",
+        capr_eta_floor=0.0,
+        capr_theta_rel=1e-30,
+        capr_theta_quad=1e-30,
+        capr_max_retry=0,
+        capr_max_model_iters=1,
+    )
+    failed = capr_repair_step(problem, w, lam, 0, fail_params, rk, direct_only=True)
+    rows.append(_record("capr_fail_no_certified_state", (not failed.accepted) and failed.ppa is None, failed.status))
     return rows
 
 def trace_tests() -> list[dict[str, object]]:
@@ -361,7 +417,7 @@ def trace_tests() -> list[dict[str, object]]:
     loss, _ = make_squared_loss(30, 4, 321, kappa=10.0, tau_tie=1e-6, reg=1e-5)
     problem = SpectralProblem("trace_test", loss, make_spectrum("topk", loss.n, 0.1), 321)
     params = AlgorithmParams(max_outer=5, max_inner=80, time_limit=5.0, tol=1e-12)
-    for method in ["eg_only", "hybrid_full", "hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only", "hybrid_ppa_one_shot", "hybrid_ppa_inner", "hybrid_ppa_block_inner"]:
+    for method in ["eg_only", "hybrid_full", "hybrid_line_fixed", "hybrid_line_armijo", "hybrid_line_residual_only", "hybrid_ppa_one_shot", "hybrid_ppa_inner", "hybrid_ppa_block_inner", "hybrid_capr_warmstart"]:
         trace = run_method(problem, method, params)
         rows.append(_record(f"trace_events_{method}", allowed_trace_events(trace), len(trace)))
         active = [row for row in trace if row.get("event_type") not in {"INIT", "STOP"}]
@@ -416,7 +472,7 @@ def trace_tests() -> list[dict[str, object]]:
 def run_all_tests(output_root: Path) -> pd.DataFrame:
     rng = np.random.default_rng(20260529)
     rows: list[dict[str, object]] = []
-    for func in [projection_tests, hs_jacobian_tests, loss_tests, ridge_convention_tests, residual_schur_tests, ppa_gradient_tests, ppa_hessian_tests, ppa_fallback_tests]:
+    for func in [projection_tests, hs_jacobian_tests, loss_tests, ridge_convention_tests, residual_schur_tests, ppa_gradient_tests, ppa_hessian_tests, ppa_fallback_tests, capr_safety_tests]:
         rows.extend(func(rng))
     rows.extend(hs_candidate_projector_tests())
     rows.extend(theta_tests())

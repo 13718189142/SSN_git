@@ -88,6 +88,10 @@ Method roles:
 - `eg_only`: robust but usually slow baseline.
 - `hybrid_line_residual_only` and `hybrid_no_restoration`: ablations only.
 
+For current SSN+PPA experiments, use the tuned fixed-mu certified retry profile
+documented in `ppa_variants_readme.md`.  The historical `L=5` repair run is a
+repair-length diagnostic, not the default SSN+PPA comparison.
+
 CVXPY is optional.  If it is not installed, objective gaps use the best final objective observed across all methods on the same problem as the reference.
 
 ## Validation

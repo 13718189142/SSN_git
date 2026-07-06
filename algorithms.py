@@ -39,6 +39,8 @@ ACCEPTED_EVENTS = {
     "LS_BACKTRACK",
     "EG_FALLBACK",
     "PPA_FALLBACK",
+    "CAPR_DIRECT_ACCEPT",
+    "CAPR_PPA_INNER_ACCEPT",
     "STAGNATION_EG_OVERRIDE",
     "PRECISION_SWITCH",
     "FAIL",
@@ -65,10 +67,14 @@ STAGNATION_METHODS = {
     "hybrid_line_auto_v2",
 }
 BLOCK_PPA_METHODS = {"hybrid_ppa_block_inner"}
+CAPR_METHODS = {
+    "hybrid_capr_direct",
+    "hybrid_capr_warmstart",
+}
 PPA_METHODS = {
     "hybrid_ppa_one_shot",
     "hybrid_ppa_inner",
-} | BLOCK_PPA_METHODS
+} | BLOCK_PPA_METHODS | CAPR_METHODS
 FULL_STEP_METHODS = {"hybrid_full", "ssn_always_full"} | PPA_METHODS
 
 
@@ -190,6 +196,34 @@ class AlgorithmParams:
     ppa_inner_abs_floor: float = 0.0
     ppa_retry_robust_phase: bool = False
     ppa_robust_maxiter: int = 100
+    # CAPR: certified approximation-proximal repair.  These options are only
+    # used by CAPR methods and leave existing SSN/PPA defaults unchanged.
+    capr_sigma_grid: tuple[float, ...] = (0.0, 1e-4, 1e-2, 1.0)
+    capr_max_model_iters: int = 8
+    capr_max_model_ls: int = 20
+    capr_model_grad_rtol: float = 1e-3
+    capr_model_grad_floor: float = 1e-12
+    capr_warm_start_ppa_inner: bool = True
+    capr_use_best_actual_psi_start: bool = True
+    capr_mu_profile: str = "fixed"
+    capr_mu_fixed: float = 2e-3
+    capr_mu_base: float = 2e-3
+    capr_mu_floor: float = 1e-8
+    capr_mu_retry_cap: float = 2e-2
+    capr_c_mu: float = 100.0
+    capr_switch_threshold: float = 1e-6
+    capr_switch_mu_small: float = 2e-3
+    capr_switch_c_mu: float = 100.0
+    capr_max_retry: int = 5
+    capr_gamma_mu: float = 2.0
+    capr_inner_budget_growth: float = 2.0
+    capr_eta_profile: str = "mixed"
+    capr_eta_floor: float = 1e-12
+    capr_theta_rel: float = 1e-1
+    capr_theta_mu: float = 1e-1
+    capr_theta_quad: float = 1e1
+    capr_summable_c0: float = 1e-2
+    capr_summable_delta: float = 0.25
 
 
 @dataclass
@@ -235,6 +269,44 @@ class PPAResult:
     envelope_passed: bool = True
     envelope_xi: float = 0.0
     envelope_eps: float = 0.0
+
+
+@dataclass
+class CAPRModelCandidate:
+    w: Array
+    step: Array
+    sigma: float
+    model_status: str
+    model_iters: int
+    model_value: float
+    model_grad_norm: float
+    actual_ppa_residual: float = math.inf
+    actual_eta: float = math.inf
+    actual_psi: float = math.inf
+    mismatch_norm: float = math.inf
+    cert_bound: float = math.inf
+    lambda_actual: Array | None = None
+    accepted: bool = False
+
+
+@dataclass
+class CAPRResult:
+    accepted: bool
+    event_type: str
+    ppa: PPAResult | None
+    retry: int
+    sigma: float | str
+    model_status: str
+    model_iters: int
+    model_grad_norm: float
+    candidate_count: int
+    direct_accepted: bool
+    warm_start_used: bool
+    best_actual_psi: float
+    mismatch_norm: float
+    cert_bound: float
+    projection_calls: int
+    status: str
 
 
 def clip_theta(theta: float, params: AlgorithmParams) -> float:
@@ -1028,6 +1100,22 @@ def _empty_step_fields(
         "ppa_retry_attempts": 0,
         "ppa_retry_status": "",
         "ppa_retry_final_reject_reason": "",
+        "capr_event": "",
+        "capr_retry": "",
+        "capr_sigma": "",
+        "capr_model_status": "",
+        "capr_model_iters": 0,
+        "capr_model_grad_norm": "",
+        "capr_candidate_count": 0,
+        "capr_actual_G_norm": "",
+        "capr_actual_G_over_eta": "",
+        "capr_mismatch_norm": "",
+        "capr_cert_bound": "",
+        "capr_cert_bound_over_eta": "",
+        "capr_actual_psi": "",
+        "capr_direct_accepted": "",
+        "capr_warm_start_used": "",
+        "capr_status": "",
         "cg_iters": 0,
         "cg_residual": "",
         "linear_residual_abs": "",
@@ -1537,6 +1625,7 @@ def ppa_fallback_inner(
     params: AlgorithmParams,
     rk: float | None = None,
     target_override: float | None = None,
+    initial_w: Array | None = None,
 ) -> PPAResult:
     w_old = np.asarray(w, dtype=float).copy()
     lam_old = np.asarray(lam, dtype=float).copy()
@@ -1551,7 +1640,14 @@ def ppa_fallback_inner(
     cg_iters_total = 0
     backtracks = 0
     status = "PPA_INNER_MAX_INNER"
-    if params.ppa_use_one_shot_init:
+    if initial_w is not None:
+        w_init = np.asarray(initial_w, dtype=float).copy()
+        if w_init.shape == w_old.shape and np.all(np.isfinite(w_init)):
+            w_cur = w_init
+        else:
+            w_cur = w_old.copy()
+            status = "PPA_INNER_BAD_WARM_START"
+    elif params.ppa_use_one_shot_init:
         one = ppa_fallback_one_shot(problem, w_old, lam_old, k, params, rk, target_override=target)
         w_cur = one.w.copy()
         projection_calls += one.projection_calls
@@ -1732,6 +1828,319 @@ def ppa_fallback_lbfgs(
         mode="robust",
         target_summable=ppa_target_summable(k, params),
     )
+
+
+def capr_choose_mu(rk: float, retry: int, params: AlgorithmParams) -> float:
+    profile = str(params.capr_mu_profile).lower()
+    rk_float = float(rk)
+    if profile == "fixed":
+        mu0 = float(params.capr_mu_fixed)
+    elif profile == "clip":
+        mu0 = max(float(params.capr_mu_floor), min(float(params.capr_mu_base), float(params.capr_c_mu) * rk_float))
+    elif profile == "switch":
+        if rk_float > float(params.capr_switch_threshold):
+            mu0 = float(params.capr_switch_mu_small)
+        else:
+            mu0 = max(float(params.capr_mu_floor), min(float(params.capr_mu_base), float(params.capr_switch_c_mu) * rk_float))
+    else:
+        raise ValueError(f"unknown capr_mu_profile={params.capr_mu_profile}")
+    mu_retry = mu0 * (float(params.capr_gamma_mu) ** max(0, int(retry)))
+    return float(max(float(params.capr_mu_floor), min(float(params.capr_mu_retry_cap), mu_retry)))
+
+
+def capr_choose_eta(rk: float, mu: float, k: int, params: AlgorithmParams) -> float:
+    rk_float = float(rk)
+    mu_float = float(max(mu, np.finfo(float).tiny))
+    summable = float(params.capr_summable_c0) / max(float(k + 1) ** (1.0 + float(params.capr_summable_delta)), np.finfo(float).tiny)
+    profile = str(params.capr_eta_profile).lower()
+    if profile == "linear":
+        raw = min(float(params.capr_theta_rel) * rk_float, float(params.capr_theta_mu) * mu_float * rk_float, summable)
+    elif profile == "quadratic":
+        raw = min(float(params.capr_theta_rel) * rk_float, float(params.capr_theta_quad) * rk_float * rk_float, summable)
+    elif profile == "mixed":
+        raw = min(float(params.capr_theta_rel) * rk_float, float(params.capr_theta_mu) * mu_float * rk_float, summable)
+        if rk_float >= 1e-7:
+            raw = min(raw, float(params.capr_theta_quad) * rk_float * rk_float)
+    else:
+        raise ValueError(f"unknown capr_eta_profile={params.capr_eta_profile}")
+    return float(max(float(params.capr_eta_floor), raw, 0.0))
+
+
+def _capr_params_for_mu(params: AlgorithmParams, mu: float, retry: int) -> AlgorithmParams:
+    inner = int(math.ceil(max(1.0, float(params.ppa_max_inner_iters)) * (float(params.capr_inner_budget_growth) ** max(0, int(retry)))))
+    return replace(
+        params,
+        ppa_beta=0.0,
+        ppa_kappa1=float(mu),
+        ppa_mu_lambda=float(mu),
+        ppa_max_inner_iters=max(1, inner),
+        ppa_reject_failed_certificate=True,
+    )
+
+
+def capr_model_value(
+    problem: SpectralProblem,
+    s: Array,
+    w_old: Array,
+    lam_old: Array,
+    ell_old: Array,
+    grad_old: Array,
+    ridge_grad_old: Array,
+    ridge_value_old: float,
+    mu: float,
+    sigma: float,
+) -> float:
+    s = np.asarray(s, dtype=float)
+    mu_float = float(max(mu, np.finfo(float).tiny))
+    ell_tilde = ell_old + grad_old @ s
+    lam_tilde = problem.project_lambda(lam_old + ell_tilde / mu_float).value
+    prox = 0.5 * mu_float * float(s @ s)
+    ridge_model = float(ridge_value_old + ridge_grad_old @ s + 0.5 * s @ problem.loss.ridge_hessian_matvec(s))
+    max_term = float(lam_tilde @ ell_tilde - 0.5 * mu_float * np.linalg.norm(lam_tilde - lam_old) ** 2)
+    cubic = (float(sigma) / 3.0) * float(np.linalg.norm(s) ** 3)
+    return float(prox + ridge_model + max_term + cubic)
+
+
+def capr_model_grad(
+    problem: SpectralProblem,
+    s: Array,
+    lam_old: Array,
+    ell_old: Array,
+    grad_old: Array,
+    ridge_grad_old: Array,
+    mu: float,
+    sigma: float,
+) -> tuple[Array, Array, Array]:
+    s = np.asarray(s, dtype=float)
+    mu_float = float(max(mu, np.finfo(float).tiny))
+    ell_tilde = ell_old + grad_old @ s
+    lam_tilde = problem.project_lambda(lam_old + ell_tilde / mu_float).value
+    grad = mu_float * s + ridge_grad_old + problem.loss.ridge_hessian_matvec(s) + grad_old.T @ lam_tilde
+    ns = float(np.linalg.norm(s))
+    if float(sigma) > 0.0 and ns > 0.0:
+        grad = grad + float(sigma) * ns * s
+    return np.asarray(grad, dtype=float), lam_tilde, ell_tilde
+
+
+def solve_capr_model_candidate(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    rk: float,
+    mu: float,
+    sigma: float,
+    params: AlgorithmParams,
+) -> CAPRModelCandidate:
+    w_old = np.asarray(w, dtype=float).copy()
+    lam_old = np.asarray(lam, dtype=float).copy()
+    ell_old = problem.losses(w_old)
+    grad_old = problem.loss.grad_matrix(w_old)
+    ridge_grad_old = problem.loss.ridge_grad(w_old)
+    ridge_value_old = problem.loss.ridge_value(w_old)
+    s0 = np.zeros(problem.d, dtype=float)
+    grad_tol = max(float(params.capr_model_grad_rtol) * float(rk), float(params.capr_model_grad_floor))
+    evals = 0
+
+    def fun_and_grad(s: Array) -> tuple[float, Array]:
+        nonlocal evals
+        evals += 1
+        value = capr_model_value(problem, s, w_old, lam_old, ell_old, grad_old, ridge_grad_old, ridge_value_old, mu, sigma)
+        grad, _, _ = capr_model_grad(problem, s, lam_old, ell_old, grad_old, ridge_grad_old, mu, sigma)
+        if not math.isfinite(float(value)) or not np.all(np.isfinite(grad)):
+            value = np.finfo(float).max
+            grad = np.nan_to_num(grad, nan=0.0, posinf=0.0, neginf=0.0)
+        return float(value), np.asarray(grad, dtype=float)
+
+    try:
+        result = minimize(
+            fun_and_grad,
+            s0,
+            jac=True,
+            method="L-BFGS-B",
+            options={
+                "maxiter": max(1, int(params.capr_max_model_iters)),
+                "gtol": grad_tol,
+                "ftol": 0.0,
+                "maxls": max(1, int(params.capr_max_model_ls)),
+            },
+        )
+        s = np.asarray(result.x, dtype=float)
+        status_code = int(getattr(result, "status", -1))
+        status = "CAPR_MODEL_SUCCESS" if bool(getattr(result, "success", False)) else f"CAPR_MODEL_STATUS_{status_code}"
+        nit = int(getattr(result, "nit", evals))
+    except Exception as exc:
+        s = s0.copy()
+        status = f"CAPR_MODEL_EXCEPTION_{type(exc).__name__}"
+        nit = 0
+    if not np.all(np.isfinite(s)):
+        s = s0.copy()
+        status = "CAPR_MODEL_NONFINITE"
+    value, grad = fun_and_grad(s)
+    grad_norm = float(np.linalg.norm(grad))
+    if grad_norm <= grad_tol:
+        status = "CAPR_MODEL_GRAD_SMALL"
+    return CAPRModelCandidate(
+        w=w_old + s,
+        step=s,
+        sigma=float(sigma),
+        model_status=status,
+        model_iters=max(1, int(nit)),
+        model_value=float(value),
+        model_grad_norm=grad_norm,
+    )
+
+
+def certify_capr_candidate(
+    problem: SpectralProblem,
+    candidate: CAPRModelCandidate,
+    w_old: Array,
+    lam_old: Array,
+    mu: float,
+    eta: float,
+) -> CAPRModelCandidate:
+    mu_float = float(max(mu, np.finfo(float).tiny))
+    lam_actual = problem.project_lambda(lam_old + problem.losses(candidate.w) / mu_float).value
+    actual_grad = mu_float * (candidate.w - w_old) + problem.loss.weighted_grad(candidate.w, lam_actual)
+    actual_norm = float(np.linalg.norm(actual_grad))
+    ell_old = problem.losses(w_old)
+    grad_old = problem.loss.grad_matrix(w_old)
+    ridge_grad_old = problem.loss.ridge_grad(w_old)
+    model_grad, _, _ = capr_model_grad(problem, candidate.step, lam_old, ell_old, grad_old, ridge_grad_old, mu_float, candidate.sigma)
+    ns = float(np.linalg.norm(candidate.step))
+    model_without_cubic = model_grad.copy()
+    if candidate.sigma > 0.0 and ns > 0.0:
+        model_without_cubic = model_without_cubic - float(candidate.sigma) * ns * candidate.step
+    mismatch = float(np.linalg.norm(actual_grad - model_without_cubic))
+    candidate.actual_ppa_residual = actual_norm
+    candidate.actual_eta = float(eta)
+    candidate.actual_psi = ppa_objective(problem, candidate.w, w_old, lam_old, mu_float, mu_float)
+    candidate.mismatch_norm = mismatch
+    candidate.cert_bound = float(candidate.model_grad_norm + float(candidate.sigma) * ns * ns + mismatch)
+    candidate.lambda_actual = lam_actual
+    candidate.accepted = bool(actual_norm <= float(eta))
+    return candidate
+
+
+def capr_repair_step(
+    problem: SpectralProblem,
+    w: Array,
+    lam: Array,
+    k: int,
+    params: AlgorithmParams,
+    rk: float,
+    *,
+    direct_only: bool = False,
+) -> CAPRResult:
+    w_old = np.asarray(w, dtype=float).copy()
+    lam_old = np.asarray(lam, dtype=float).copy()
+    candidate_count = 0
+    projection_calls = 0
+    last_candidate: CAPRModelCandidate | None = None
+    warm_start_enabled = bool(params.capr_warm_start_ppa_inner) and not direct_only
+
+    for retry in range(max(0, int(params.capr_max_retry)) + 1):
+        mu = capr_choose_mu(float(rk), retry, params)
+        eta = capr_choose_eta(float(rk), mu, k, params)
+        psi_current = ppa_objective(problem, w_old, w_old, lam_old, mu, mu)
+        best_start: Array | None = None
+        best_actual_psi = math.inf
+        best_candidate: CAPRModelCandidate | None = None
+        for sigma in tuple(float(v) for v in params.capr_sigma_grid):
+            candidate_count += 1
+            cand = solve_capr_model_candidate(problem, w_old, lam_old, float(rk), mu, sigma, params)
+            cand = certify_capr_candidate(problem, cand, w_old, lam_old, mu, eta)
+            projection_calls += 4
+            last_candidate = cand
+            if cand.accepted and cand.lambda_actual is not None:
+                ppa = PPAResult(
+                    w=np.asarray(cand.w, dtype=float).copy(),
+                    lam=np.asarray(cand.lambda_actual, dtype=float).copy(),
+                    mu=mu,
+                    mu_lambda=mu,
+                    alpha=1.0 / max(mu, np.finfo(float).tiny),
+                    residual_norm=problem.residual_norm(cand.w, cand.lambda_actual),
+                    ppa_residual=cand.actual_ppa_residual,
+                    target=eta,
+                    accepted=True,
+                    inner_iters=cand.model_iters,
+                    cg_iters_total=0,
+                    line_search_backtracks=0,
+                    projection_calls=projection_calls,
+                    status="CAPR_DIRECT_CERTIFIED",
+                    mode="capr_direct",
+                    target_summable=math.inf,
+                )
+                return CAPRResult(
+                    accepted=True,
+                    event_type="CAPR_DIRECT_ACCEPT",
+                    ppa=ppa,
+                    retry=retry,
+                    sigma=sigma,
+                    model_status=cand.model_status,
+                    model_iters=cand.model_iters,
+                    model_grad_norm=cand.model_grad_norm,
+                    candidate_count=candidate_count,
+                    direct_accepted=True,
+                    warm_start_used=False,
+                    best_actual_psi=cand.actual_psi,
+                    mismatch_norm=cand.mismatch_norm,
+                    cert_bound=cand.cert_bound,
+                    projection_calls=projection_calls,
+                    status="CAPR_DIRECT_ACCEPT",
+                )
+            if warm_start_enabled and math.isfinite(cand.actual_psi) and cand.actual_psi < best_actual_psi:
+                best_actual_psi = float(cand.actual_psi)
+                best_start = np.asarray(cand.w, dtype=float).copy()
+                best_candidate = cand
+
+        if warm_start_enabled:
+            warm_start_used = bool(best_start is not None and (not params.capr_use_best_actual_psi_start or best_actual_psi <= psi_current))
+            if not warm_start_used:
+                best_start = None
+            attempt_params = _capr_params_for_mu(params, mu, retry)
+            ppa = ppa_fallback_inner(problem, w_old, lam_old, k, attempt_params, float(rk), target_override=eta, initial_w=best_start)
+            projection_calls += int(ppa.projection_calls)
+            if ppa.accepted and ppa.ppa_residual <= eta:
+                cand_for_stats = best_candidate or last_candidate
+                return CAPRResult(
+                    accepted=True,
+                    event_type="CAPR_PPA_INNER_ACCEPT",
+                    ppa=ppa,
+                    retry=retry,
+                    sigma=(cand_for_stats.sigma if cand_for_stats is not None else ""),
+                    model_status=(cand_for_stats.model_status if cand_for_stats is not None else ""),
+                    model_iters=(cand_for_stats.model_iters if cand_for_stats is not None else 0),
+                    model_grad_norm=(cand_for_stats.model_grad_norm if cand_for_stats is not None else math.nan),
+                    candidate_count=candidate_count,
+                    direct_accepted=False,
+                    warm_start_used=warm_start_used,
+                    best_actual_psi=best_actual_psi,
+                    mismatch_norm=(cand_for_stats.mismatch_norm if cand_for_stats is not None else math.nan),
+                    cert_bound=(cand_for_stats.cert_bound if cand_for_stats is not None else math.nan),
+                    projection_calls=projection_calls,
+                    status="CAPR_PPA_INNER_ACCEPT",
+                )
+
+    cand_for_stats = last_candidate
+    return CAPRResult(
+        accepted=False,
+        event_type="CAPR_FAIL",
+        ppa=None,
+        retry=max(0, int(params.capr_max_retry)),
+        sigma=(cand_for_stats.sigma if cand_for_stats is not None else ""),
+        model_status=(cand_for_stats.model_status if cand_for_stats is not None else ""),
+        model_iters=(cand_for_stats.model_iters if cand_for_stats is not None else 0),
+        model_grad_norm=(cand_for_stats.model_grad_norm if cand_for_stats is not None else math.nan),
+        candidate_count=candidate_count,
+        direct_accepted=False,
+        warm_start_used=False,
+        best_actual_psi=(cand_for_stats.actual_psi if cand_for_stats is not None else math.nan),
+        mismatch_norm=(cand_for_stats.mismatch_norm if cand_for_stats is not None else math.nan),
+        cert_bound=(cand_for_stats.cert_bound if cand_for_stats is not None else math.nan),
+        projection_calls=projection_calls,
+        status="CAPR_FAIL",
+    )
+
 
 def run_method(
     problem: SpectralProblem,
@@ -1955,6 +2364,24 @@ def run_method(
             "ppa_retry_status": "",
             "ppa_retry_final_reject_reason": "",
             "projection_calls": 0,
+        }
+        capr_stats: dict[str, int | float | str | bool] = {
+            "capr_event": "",
+            "capr_retry": "",
+            "capr_sigma": "",
+            "capr_model_status": "",
+            "capr_model_iters": 0,
+            "capr_model_grad_norm": "",
+            "capr_candidate_count": 0,
+            "capr_actual_G_norm": "",
+            "capr_actual_G_over_eta": "",
+            "capr_mismatch_norm": "",
+            "capr_cert_bound": "",
+            "capr_cert_bound_over_eta": "",
+            "capr_actual_psi": "",
+            "capr_direct_accepted": "",
+            "capr_warm_start_used": "",
+            "capr_status": "",
         }
         cg_iters = 0
         cg_residual: float | str = ""
@@ -2235,112 +2662,174 @@ def run_method(
                     theta_updated = True
                 if method in PPA_METHODS:
                     ppa_index = ppa_fallback_count if active_params.ppa_mu_use_fallback_count or method in BLOCK_PPA_METHODS else k
-                    retry_max = max(1, int(active_params.ppa_retry_max_attempts))
-                    retry_enabled = retry_max > 1
-                    fixed_target = None
-                    if active_params.ppa_retry_fixed_target:
-                        base_mu = ppa_mu(ppa_index, active_params)
-                        fixed_target = ppa_target_practical(base_mu, float(rk), active_params, ppa_index)
-                    ppa: PPAResult | None = None
-                    ppa_accepted = False
-                    ppa_projection_calls_total = 0
-                    ppa_inner_iters_total = 0
-                    ppa_cg_iters_total = 0
-                    ppa_backtracks_total = 0
-                    retry_attempts_used = 0
-                    ppa_reject_reason = ""
-                    for retry_attempt in range(retry_max):
-                        retry_attempts_used = retry_attempt + 1
-                        attempt_params = ppa_retry_attempt_params(active_params, ppa_index, retry_attempt) if retry_enabled else active_params
-                        attempt_target = fixed_target if fixed_target is not None else None
-                        if method in {"hybrid_ppa_inner", "hybrid_ppa_block_inner"}:
-                            attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
-                        else:
-                            attempt_ppa = ppa_fallback_one_shot(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
-                            if attempt_params.ppa_escalate_to_inner and not attempt_ppa.accepted:
-                                attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
-                        attempt_projection_calls = int(attempt_ppa.projection_calls)
-                        attempt_inner_iters = int(attempt_ppa.inner_iters)
-                        attempt_cg_iters = int(attempt_ppa.cg_iters_total)
-                        attempt_backtracks = int(attempt_ppa.line_search_backtracks)
-                        if active_params.ppa_retry_robust_phase and not attempt_ppa.accepted:
-                            robust_ppa = ppa_fallback_lbfgs(
-                                problem,
-                                w,
-                                lam,
-                                ppa_index,
-                                attempt_params,
-                                float(rk),
-                                target_override=attempt_target,
-                                initial_w=attempt_ppa.w,
-                            )
-                            attempt_projection_calls += int(robust_ppa.projection_calls)
-                            attempt_inner_iters += int(robust_ppa.inner_iters)
-                            attempt_cg_iters += int(robust_ppa.cg_iters_total)
-                            attempt_backtracks += int(robust_ppa.line_search_backtracks)
-                            attempt_ppa = robust_ppa
-                        envelope_bound, _, envelope_xi, envelope_eps = ppa_residual_envelope(residual_history, k, active_params)
-                        envelope_passed = bool(float(attempt_ppa.residual_norm) <= envelope_bound)
-                        attempt_ppa.envelope_bound = envelope_bound
-                        attempt_ppa.envelope_passed = envelope_passed
-                        attempt_ppa.envelope_xi = envelope_xi
-                        attempt_ppa.envelope_eps = envelope_eps
-                        ppa_projection_calls_total += attempt_projection_calls
-                        ppa_inner_iters_total += attempt_inner_iters
-                        ppa_cg_iters_total += attempt_cg_iters
-                        ppa_backtracks_total += attempt_backtracks
-                        ppa = attempt_ppa
-                        certificate_ok = (not active_params.ppa_reject_failed_certificate) or bool(ppa.accepted)
-                        if certificate_ok and envelope_passed:
-                            ppa_accepted = True
-                            ppa_reject_reason = ""
-                            break
-                        ppa_reject_reason = "ppa_certificate_failed" if not certificate_ok else "ppa_residual_envelope_failed"
-                        if deadline is not None and perf_counter() >= deadline:
-                            ppa_reject_reason = "ppa_retry_time_limit"
-                            break
-                    if ppa is None:
-                        event = "FAIL"
-                        reject_reason = "ppa_retry_no_attempt"
-                    else:
-                        ppa_stats = {
-                            "ppa_mu": ppa.mu,
-                            "ppa_mu_lambda": ppa.mu_lambda,
-                            "ppa_alpha": ppa.alpha,
-                            "ppa_residual": ppa.ppa_residual,
-                            "ppa_target": ppa.target,
-                            "ppa_target_summable": ppa.target_summable,
-                            "ppa_envelope_bound": ppa.envelope_bound,
-                            "ppa_envelope_passed": ppa.envelope_passed,
-                            "ppa_envelope_xi": ppa.envelope_xi,
-                            "ppa_envelope_eps": ppa.envelope_eps,
-                            "ppa_residual_scaled": ppa.ppa_residual * ppa.mu * ppa.mu,
-                            "ppa_inner_iters": ppa_inner_iters_total,
-                            "ppa_cg_iters_total": ppa_cg_iters_total,
-                            "ppa_line_search_backtracks": ppa_backtracks_total,
-                            "ppa_status": ppa.status,
-                            "ppa_mode": ppa.mode,
-                            "accepted_ppa_tolerance": ppa.accepted,
-                            "ppa_retry_attempts": retry_attempts_used,
-                            "ppa_retry_status": "accepted" if ppa_accepted else "exhausted",
-                            "ppa_retry_final_reject_reason": ppa_reject_reason,
-                            "projection_calls": ppa_projection_calls_total,
+                    if method in CAPR_METHODS:
+                        capr = capr_repair_step(
+                            problem,
+                            w,
+                            lam,
+                            ppa_index,
+                            active_params,
+                            float(rk),
+                            direct_only=(method == "hybrid_capr_direct"),
+                        )
+                        ppa = capr.ppa
+                        if ppa is not None:
+                            ppa_stats = {
+                                "ppa_mu": ppa.mu,
+                                "ppa_mu_lambda": ppa.mu_lambda,
+                                "ppa_alpha": ppa.alpha,
+                                "ppa_residual": ppa.ppa_residual,
+                                "ppa_target": ppa.target,
+                                "ppa_target_summable": ppa.target_summable,
+                                "ppa_envelope_bound": ppa.envelope_bound,
+                                "ppa_envelope_passed": ppa.envelope_passed,
+                                "ppa_envelope_xi": ppa.envelope_xi,
+                                "ppa_envelope_eps": ppa.envelope_eps,
+                                "ppa_residual_scaled": ppa.ppa_residual * ppa.mu * ppa.mu,
+                                "ppa_inner_iters": ppa.inner_iters,
+                                "ppa_cg_iters_total": ppa.cg_iters_total,
+                                "ppa_line_search_backtracks": ppa.line_search_backtracks,
+                                "ppa_status": ppa.status,
+                                "ppa_mode": ppa.mode,
+                                "accepted_ppa_tolerance": ppa.accepted,
+                                "ppa_retry_attempts": capr.retry + 1,
+                                "ppa_retry_status": "accepted" if capr.accepted else "exhausted",
+                                "ppa_retry_final_reject_reason": "" if capr.accepted else capr.status,
+                                "projection_calls": ppa.projection_calls,
+                            }
+                        capr_stats = {
+                            "capr_event": capr.event_type,
+                            "capr_retry": capr.retry,
+                            "capr_sigma": capr.sigma,
+                            "capr_model_status": capr.model_status,
+                            "capr_model_iters": capr.model_iters,
+                            "capr_model_grad_norm": capr.model_grad_norm,
+                            "capr_candidate_count": capr.candidate_count,
+                            "capr_actual_G_norm": ppa.ppa_residual if ppa is not None else "",
+                            "capr_actual_G_over_eta": (ppa.ppa_residual / max(ppa.target, 1e-300)) if ppa is not None else "",
+                            "capr_mismatch_norm": capr.mismatch_norm,
+                            "capr_cert_bound": capr.cert_bound,
+                            "capr_cert_bound_over_eta": (capr.cert_bound / max(ppa.target, 1e-300)) if ppa is not None and math.isfinite(float(capr.cert_bound)) else "",
+                            "capr_actual_psi": capr.best_actual_psi,
+                            "capr_direct_accepted": capr.direct_accepted,
+                            "capr_warm_start_used": capr.warm_start_used,
+                            "capr_status": capr.status,
                         }
-                        projection_calls += int(ppa_projection_calls_total)
-                        if ppa_accepted:
+                        projection_calls += int(capr.projection_calls)
+                        if capr.accepted and ppa is not None:
                             w = np.asarray(ppa.w, dtype=float)
                             lam = np.asarray(ppa.lam, dtype=float)
-                            event = "PPA_FALLBACK"
-                        elif retry_enabled and not active_params.ppa_retry_exhausted_to_eg:
-                            event = "FAIL"
-                            reject_reason = ppa_reject_reason or "ppa_retry_exhausted"
+                            event = capr.event_type
                         else:
-                            reject_reason = ppa_reject_reason or "ppa_certificate_failed"
-                            w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
-                            projection_calls += int(eg_stats["projection_calls"])
-                            event = "EG_FALLBACK"
-                            if strict_eg_active:
-                                strict_eg_remaining = max(0, strict_eg_remaining - 1)
+                            event = "FAIL"
+                            reject_reason = capr.status or "capr_failed_certificate"
+                    else:
+                        retry_max = max(1, int(active_params.ppa_retry_max_attempts))
+                        retry_enabled = retry_max > 1
+                        fixed_target = None
+                        if active_params.ppa_retry_fixed_target:
+                            base_mu = ppa_mu(ppa_index, active_params)
+                            fixed_target = ppa_target_practical(base_mu, float(rk), active_params, ppa_index)
+                        ppa: PPAResult | None = None
+                        ppa_accepted = False
+                        ppa_projection_calls_total = 0
+                        ppa_inner_iters_total = 0
+                        ppa_cg_iters_total = 0
+                        ppa_backtracks_total = 0
+                        retry_attempts_used = 0
+                        ppa_reject_reason = ""
+                        for retry_attempt in range(retry_max):
+                            retry_attempts_used = retry_attempt + 1
+                            attempt_params = ppa_retry_attempt_params(active_params, ppa_index, retry_attempt) if retry_enabled else active_params
+                            attempt_target = fixed_target if fixed_target is not None else None
+                            if method in {"hybrid_ppa_inner", "hybrid_ppa_block_inner"}:
+                                attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                            else:
+                                attempt_ppa = ppa_fallback_one_shot(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                                if attempt_params.ppa_escalate_to_inner and not attempt_ppa.accepted:
+                                    attempt_ppa = ppa_fallback_inner(problem, w, lam, ppa_index, attempt_params, float(rk), target_override=attempt_target)
+                            attempt_projection_calls = int(attempt_ppa.projection_calls)
+                            attempt_inner_iters = int(attempt_ppa.inner_iters)
+                            attempt_cg_iters = int(attempt_ppa.cg_iters_total)
+                            attempt_backtracks = int(attempt_ppa.line_search_backtracks)
+                            if active_params.ppa_retry_robust_phase and not attempt_ppa.accepted:
+                                robust_ppa = ppa_fallback_lbfgs(
+                                    problem,
+                                    w,
+                                    lam,
+                                    ppa_index,
+                                    attempt_params,
+                                    float(rk),
+                                    target_override=attempt_target,
+                                    initial_w=attempt_ppa.w,
+                                )
+                                attempt_projection_calls += int(robust_ppa.projection_calls)
+                                attempt_inner_iters += int(robust_ppa.inner_iters)
+                                attempt_cg_iters += int(robust_ppa.cg_iters_total)
+                                attempt_backtracks += int(robust_ppa.line_search_backtracks)
+                                attempt_ppa = robust_ppa
+                            envelope_bound, _, envelope_xi, envelope_eps = ppa_residual_envelope(residual_history, k, active_params)
+                            envelope_passed = bool(float(attempt_ppa.residual_norm) <= envelope_bound)
+                            attempt_ppa.envelope_bound = envelope_bound
+                            attempt_ppa.envelope_passed = envelope_passed
+                            attempt_ppa.envelope_xi = envelope_xi
+                            attempt_ppa.envelope_eps = envelope_eps
+                            ppa_projection_calls_total += attempt_projection_calls
+                            ppa_inner_iters_total += attempt_inner_iters
+                            ppa_cg_iters_total += attempt_cg_iters
+                            ppa_backtracks_total += attempt_backtracks
+                            ppa = attempt_ppa
+                            certificate_ok = (not active_params.ppa_reject_failed_certificate) or bool(ppa.accepted)
+                            if certificate_ok and envelope_passed:
+                                ppa_accepted = True
+                                ppa_reject_reason = ""
+                                break
+                            ppa_reject_reason = "ppa_certificate_failed" if not certificate_ok else "ppa_residual_envelope_failed"
+                            if deadline is not None and perf_counter() >= deadline:
+                                ppa_reject_reason = "ppa_retry_time_limit"
+                                break
+                        if ppa is None:
+                            event = "FAIL"
+                            reject_reason = "ppa_retry_no_attempt"
+                        else:
+                            ppa_stats = {
+                                "ppa_mu": ppa.mu,
+                                "ppa_mu_lambda": ppa.mu_lambda,
+                                "ppa_alpha": ppa.alpha,
+                                "ppa_residual": ppa.ppa_residual,
+                                "ppa_target": ppa.target,
+                                "ppa_target_summable": ppa.target_summable,
+                                "ppa_envelope_bound": ppa.envelope_bound,
+                                "ppa_envelope_passed": ppa.envelope_passed,
+                                "ppa_envelope_xi": ppa.envelope_xi,
+                                "ppa_envelope_eps": ppa.envelope_eps,
+                                "ppa_residual_scaled": ppa.ppa_residual * ppa.mu * ppa.mu,
+                                "ppa_inner_iters": ppa_inner_iters_total,
+                                "ppa_cg_iters_total": ppa_cg_iters_total,
+                                "ppa_line_search_backtracks": ppa_backtracks_total,
+                                "ppa_status": ppa.status,
+                                "ppa_mode": ppa.mode,
+                                "accepted_ppa_tolerance": ppa.accepted,
+                                "ppa_retry_attempts": retry_attempts_used,
+                                "ppa_retry_status": "accepted" if ppa_accepted else "exhausted",
+                                "ppa_retry_final_reject_reason": ppa_reject_reason,
+                                "projection_calls": ppa_projection_calls_total,
+                            }
+                            projection_calls += int(ppa_projection_calls_total)
+                            if ppa_accepted:
+                                w = np.asarray(ppa.w, dtype=float)
+                                lam = np.asarray(ppa.lam, dtype=float)
+                                event = "PPA_FALLBACK"
+                            elif retry_enabled and not active_params.ppa_retry_exhausted_to_eg:
+                                event = "FAIL"
+                                reject_reason = ppa_reject_reason or "ppa_retry_exhausted"
+                            else:
+                                reject_reason = ppa_reject_reason or "ppa_certificate_failed"
+                                w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
+                                projection_calls += int(eg_stats["projection_calls"])
+                                event = "EG_FALLBACK"
+                                if strict_eg_active:
+                                    strict_eg_remaining = max(0, strict_eg_remaining - 1)
                     ppa_fallback_count += 1
                 else:
                     w, lam, eg_stats = eg_fallback(problem, w, lam, rk, active_params, deadline)
@@ -2429,6 +2918,22 @@ def run_method(
                 "ppa_retry_attempts": ppa_stats.get("ppa_retry_attempts", 0),
                 "ppa_retry_status": ppa_stats.get("ppa_retry_status", ""),
                 "ppa_retry_final_reject_reason": ppa_stats.get("ppa_retry_final_reject_reason", ""),
+                "capr_event": capr_stats.get("capr_event", ""),
+                "capr_retry": capr_stats.get("capr_retry", ""),
+                "capr_sigma": capr_stats.get("capr_sigma", ""),
+                "capr_model_status": capr_stats.get("capr_model_status", ""),
+                "capr_model_iters": capr_stats.get("capr_model_iters", 0),
+                "capr_model_grad_norm": capr_stats.get("capr_model_grad_norm", ""),
+                "capr_candidate_count": capr_stats.get("capr_candidate_count", 0),
+                "capr_actual_G_norm": capr_stats.get("capr_actual_G_norm", ""),
+                "capr_actual_G_over_eta": capr_stats.get("capr_actual_G_over_eta", ""),
+                "capr_mismatch_norm": capr_stats.get("capr_mismatch_norm", ""),
+                "capr_cert_bound": capr_stats.get("capr_cert_bound", ""),
+                "capr_cert_bound_over_eta": capr_stats.get("capr_cert_bound_over_eta", ""),
+                "capr_actual_psi": capr_stats.get("capr_actual_psi", ""),
+                "capr_direct_accepted": capr_stats.get("capr_direct_accepted", ""),
+                "capr_warm_start_used": capr_stats.get("capr_warm_start_used", ""),
+                "capr_status": capr_stats.get("capr_status", ""),
                 "cg_iters": cg_iters,
                 "cg_residual": cg_residual,
                 "linear_residual_abs": linear_residual_abs,
